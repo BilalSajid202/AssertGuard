@@ -139,9 +139,10 @@ If the machine lost power during a replay, list leftovers with `docker ps -a --f
 
 - Static analysis sees structure, not meaning. Common ways to stop exercising the application are reported,
   but not every one can be. Replay helps here.
-- Ordinary refactoring can still be reported. On code the scanner had never seen, about one in four
-  blocking reports was a false alarm. See the [benchmark record](BENCHMARK.md) before you make the scan
-  a required check, and use reviewed waivers for confirmed false alarms.
+- Ordinary refactoring can still be reported. In the history of six open-source projects, 26% of the blocking
+  reports were false alarms in one sample and 56% in another. A single large rewrite can cause dozens.
+  See the [benchmark record](BENCHMARK.md) before you make the scan a required check, and use reviewed
+  waivers for confirmed false alarms.
 - More statements inside a `pytest.raises` block, and fewer Hypothesis examples, are not reported.
 - Thresholds or selections set outside pytest and coverage files (CI scripts, `tox` commands, Makefiles,
   `PYTEST_ADDOPTS`) are not read.
