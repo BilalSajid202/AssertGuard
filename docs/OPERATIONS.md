@@ -139,8 +139,9 @@ If the machine lost power during a replay, list leftovers with `docker ps -a --f
 
 - Static analysis sees structure, not meaning. Common ways to stop exercising the application are reported,
   but not every one can be. Replay helps here.
-- Ordinary refactoring can still be reported. In the history of six open-source projects, 26% of the blocking
-  reports were false alarms in one sample and 56% in another. A single large rewrite can cause dozens.
+- Ordinary refactoring can still be reported. In the history of eight open-source projects, 43% of the blocking
+  reports were false alarms, and 15 of 480 commits were blocked only by false alarms. A single large rewrite
+  can cause hundreds. Test files merged through a parametrized fixture are not recognized.
   See the [benchmark record](BENCHMARK.md) before you make the scan a required check, and use reviewed
   waivers for confirmed false alarms.
 - More statements inside a `pytest.raises` block, and fewer Hypothesis examples, are not reported.
