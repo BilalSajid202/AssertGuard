@@ -22,9 +22,26 @@ jobs:
           - { os: ubuntu-latest, python: "3.14" }
           - { os: windows-latest, python: "3.11" }
           - { os: windows-latest, python: "3.14" }
-          - { os: macos-latest, python: "3.11" }
-          - { os: macos-latest, python: "3.14" }
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: ${{ matrix.python }}
+      - run: python -m pip install "setuptools>=77" -e ".[dev]"
+      - run: python -m pytest -n 4
+
+  # Publishing does not wait for this job, because macOS machines can stay unavailable for a long time.
+  # Look at its result by hand.
+  test-macos:
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ["3.11", "3.14"]
+    runs-on: macos-latest
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
