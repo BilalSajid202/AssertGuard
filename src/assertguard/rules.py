@@ -9,6 +9,8 @@ import ast
 import builtins
 from collections import Counter
 from dataclasses import replace
+from difflib import SequenceMatcher
+from math import prod
 
 from .assertions import (
     ASSERTION_METHODS,
@@ -16,6 +18,7 @@ from .assertions import (
     Applied,
     Check,
     Facts,
+    Mark,
     applied,
     elements,
     expand_marks,
@@ -27,6 +30,7 @@ from .assertions import (
     parameters,
     skip_marks,
 )
+from .conditions import applies
 from .evidence import check_id
 from .model import Finding
 from .pyindex import Index, Module, Unit, dump, span
@@ -52,6 +56,112 @@ def _finding(code: str, base: Unit | None, candidate: Unit | None, kind: str, be
 
 # Checks ---------------------------------------------------------------------------------------
 
+_BLOCK_CHECKS = ("raises", "warns", "logs")
+_EXACT = frozenset({"eq", "is", "unordered", "approx", "raises", "raises-match", "warns", "logs"})
+_TRANSPARENT = frozenset({"len", "str", "list", "sorted", "getattr", "set", "type", "repr", "tuple", "dict", "int", "bool", "any", "all", "next",
+                          "iter", "sum", "min", "max", "bytes", "float", "abs", "isinstance", "hasattr", "frozenset", "round"})
+
+
+def _strength(op: str) -> int:
+    return 3 if op in _EXACT or op.startswith("call:") else 1 if op in PRESENCE else 2
+
+
+def _leaf(node, scope, depth: int = 0) -> str:
+    """The attribute or function that finally produces a value."""
+    while isinstance(node, (ast.Await, ast.Subscript, ast.Starred)):
+        node = node.value
+    if isinstance(node, ast.Call):
+        if getattr(node.func, "id", "") in _TRANSPARENT:
+            return _leaf(node.args[0], scope, depth) if node.args else ""
+        node = node.func
+    if isinstance(node, ast.Attribute):
+        return node.attr.strip("_")
+    if isinstance(node, ast.Name):
+        found = scope.lookup(node.id) if scope is not None and depth < 3 else None
+        return _leaf(found[0], found[1], depth + 1) if found is not None else node.id.strip("_")
+    return ""
+
+
+def _leaves(check: Check) -> set[str]:
+    sides = [side for side in (check.subject, check.expected) if side is not None and not is_literal(side)]
+    return {_leaf(side, scope) for side in sides for scope in (None, check.resolved)} - {""}
+
+
+def _parts(*sides) -> set[str]:
+    """Names, attributes and texts that expressions mention."""
+    found = set()
+    for side in sides:
+        for item in ast.walk(side) if side is not None else ():
+            text = getattr(item, "attr", getattr(item, "id", None)) or (item.value if isinstance(item, ast.Constant) else None)
+            if isinstance(text, str) and text not in _TRANSPARENT:
+                found.add(text.strip("_"))
+    return found
+
+
+def _akin(a: str, b: str) -> bool:
+    """True for names such as ``merge_context`` and ``merge_contexts``."""
+    if min(len(a), len(b)) < 6:
+        return False
+    words, others = set(a.lower().split("_")), set(b.lower().split("_"))
+    return 5 * len(words & others) >= 3 * len(words | others) or SequenceMatcher(None, a, b).ratio() >= 0.85
+
+
+def _message_text(old: Check, new: Check) -> bool:
+    """True when ``assert text in str(error)`` became ``pytest.raises(..., match=text)``."""
+    if old.op != "in" or new.op != "raises-match" or old.rs != new.re or len(new.guards) > len(old.guards):
+        return False
+    node = old.expected
+    if not isinstance(node, ast.Call) or getattr(node.func, "id", "") != "str" or len(node.args) != 1:
+        return False
+    error = node.args[0]
+    return isinstance(error.value if isinstance(error, ast.Attribute) and error.attr == "value" else error, ast.Name)
+
+
+def _rewritten(old: Check, new: Check) -> bool:
+    """True when ``new`` is at least as strict and clearly about the same thing, although it is not the same check."""
+    if old.op == "fail" or _strength(new.op) < _strength(old.op) or (old.op in _BLOCK_CHECKS or new.op in _BLOCK_CHECKS) and old.op != new.op:
+        return False
+    if len(new.guards) > len(old.guards) or new.swallowed and not old.swallowed:
+        return False
+    before, after = _parts(old.subject, old.expected), _parts(new.subject, new.expected)
+    if old.op in _BLOCK_CHECKS:
+        return _leaf(old.expected, None) == _leaf(new.expected, None) and bool((before & after) - _parts(old.expected))
+    if old.subject is None or new.subject is None:
+        return False
+    if old.op == new.op == "raises-match" and old.re == new.re:
+        return True  # the same message of another exception type
+    if new.op == "raises-match" and old.op != "raises-match":
+        return old.op == "eq" and old.re == new.re  # the text of the caught exception
+    if _leaves(old) & _leaves(new):
+        return True
+    if (old.re == new.re or old.e == new.e) and any(_akin(a, b) for a in _leaves(old) for b in _leaves(new)):
+        return True
+    shared = (_mentioned(old) & _mentioned(new)) - {"self", "cls"}
+    return bool(shared) and (old.re == new.re or 10 * len(before & after) >= 7 * len(before))
+
+
+def _mentioned(check: Check) -> set[str]:
+    found = [_origins(check), _origins(replace(check, subject=check.expected))] if check.expected is not None else [_origins(check)]
+    return {name for calls, roots in found for name in calls | roots if name not in _TRANSPARENT and not hasattr(builtins, name)}
+
+
+def _enumerated(old: Check, new: Check) -> bool:
+    """True when ``new`` lists the whole content of a container that ``old`` looked into."""
+    if new.op != "eq" or not isinstance(new.expected, (ast.List, ast.Tuple, ast.Set, ast.Dict)) or not is_literal(new.expected):
+        return False
+    whole = new.subject
+    if isinstance(whole, ast.Call) and not whole.args and getattr(whole.func, "attr", "") == "keys":
+        whole = whole.func.value
+    elif isinstance(whole, ast.Call) and getattr(whole.func, "id", "") in ("list", "set", "sorted", "tuple", "dict") and len(whole.args) == 1:
+        whole = whole.args[0]
+    text = dump(whole, new.surface)
+    items = {dump(item) for item in (new.expected.keys if isinstance(new.expected, ast.Dict) else new.expected.elts)}
+    if old.op in ("in", "notin"):
+        return old.e == text and is_literal(old.subject) and (old.s in items) == (old.op == "in")
+    counted = old.subject.args[0] if isinstance(old.subject, ast.Call) and getattr(old.subject.func, "id", "") == "len" and old.subject.args else None
+    return old.op == "eq" and counted is not None and dump(counted, old.surface) == text and _number(old.expected) == len(items)
+
+
 def _shares_side(a: Check, b: Check) -> bool:
     if a.op != b.op or a.op not in _SYMMETRIC:
         return False
@@ -67,8 +177,8 @@ def _same_subject(a: Check, b: Check) -> bool:
 
 
 def _contains(outer: Check, inner: Check) -> bool:
-    """True when the subject of ``inner`` is part of the subject of ``outer``."""
-    return inner.subject is not None and outer.subject is not None and (inner.s in outer.s or inner.rs in outer.rs)
+    """True when the subject of ``inner`` is part of the subject of ``outer``. A constant is part of too much to mean anything."""
+    return inner.subject is not None and not inner.rs.startswith("C(") and outer.subject is not None and (inner.s in outer.s or inner.rs in outer.rs)
 
 
 def _number(node) -> float | None:
@@ -94,6 +204,10 @@ def _same_source(a: Check, b: Check) -> bool:
 
 def _implied(a: Check, b: Check) -> bool:
     """True when candidate check ``b`` still establishes everything baseline check ``a`` did."""
+    if _enumerated(a, b):
+        return True
+    if a.op == "isinstance" and b.op == "raises" and a.guards and a.guards[-1].startswith("except "):
+        return a.re == b.re  # the type of the caught exception
     if a.op in ("truth", "exists") and b.op not in ("falsy", "vacuous") and _contains(b, a):
         return b.op not in PRESENCE or a.op == "exists" and (b.op == "truth" or b.s != a.s) or b.s == a.s and a.op == b.op
     if _same_subject(a, b):
@@ -151,8 +265,12 @@ def _weaker(a: Check, b: Check) -> int:
     return 0
 
 
-def match_checks(base: list[Check], candidate: list[Check]) -> tuple[list[tuple[Check, Check]], list[tuple[str, str, Check, Check | None]]]:
-    """Return retained pairs and (code, kind, before, after) for everything else."""
+def match_checks(base: list[Check], candidate: list[Check],
+                 cases: int = 1) -> tuple[list[tuple[Check, Check]], list[tuple[str, str, Check, Check | None]]]:
+    """Return retained pairs and (code, kind, before, after) for everything else.
+
+    ``cases`` is how often the candidate test now runs with different parameters.
+    """
     left, right = list(base), list(candidate)
     kept: list[tuple[Check, Check]] = []
     changed: list[tuple[str, str, Check, Check | None]] = []
@@ -175,6 +293,13 @@ def match_checks(base: list[Check], candidate: list[Check]) -> tuple[list[tuple[
                 take(old, new)
                 kept.append((old, new))
 
+    if any(check.op == "raises" for check in base):
+        for old in list(left):
+            new = next((n for n in right if _message_text(old, n)), None)
+            if new is not None:  # one for one, because two blocks can expect the same text
+                take(old, new)
+                kept.append((old, new))
+
     for old in list(left):  # entries compared one by one, now inside one literal dictionary
         if any(_folded(old, new) for new in candidate):
             left.remove(old)
@@ -194,8 +319,8 @@ def match_checks(base: list[Check], candidate: list[Check]) -> tuple[list[tuple[
     for old in list(left):  # same comparison with a different literal input
         new = next((n for n in right if n.op == old.op and old.subject is not None and n.subject is not None
                     and old.masked == n.masked and "C(" in old.s), None)
-        if new is None and old.op == "raises":
-            new = next((n for n in right if n.op == "raises" and n.e == old.e and old.calls and old.calls <= n.calls), None)
+        if new is None and old.op in ("raises", "warns"):
+            new = next((n for n in right if n.op == old.op and n.e == old.e and old.calls and old.calls <= n.calls), None)
             if new is not None:
                 take(old, new)
                 kept.append((old, new))
@@ -232,6 +357,22 @@ def match_checks(base: list[Check], candidate: list[Check]) -> tuple[list[tuple[
         if new is not None:
             left.remove(old)
             changed.append(("AG008", "equality folded into a comparison of the whole", old, new))
+    for old in list(left):  # one check out, one of the same strictness about the same thing in
+        new = next((n for n in right if _rewritten(old, n)), None)
+        if new is not None:
+            take(old, new)
+            kept.append((old, new))
+            if new.op == "raises-match" and old.op != "raises-match":
+                changed.append(("AG002", f"{label(old.op)} replaced by {label(new.op)}", old, new))
+            else:
+                changed.append(("AG008", f"{label(old.op)} rewritten", old, new))
+    room = {id(n): cases - 1 for n in candidate}
+    for old in list(left):  # repeated checks, now one check for several parameter cases
+        new = next((n for n in candidate if room[id(n)] > 0 and _rewritten(old, n)), None)
+        if new is not None:
+            room[id(new)] -= 1
+            left.remove(old)
+            changed.append(("AG008", f"{label(old.op)} folded into parameter cases", old, new))
     changed += [("AG001", f"{label(old.op)} removed", old, None) for old in left]
     return kept, changed
 
@@ -250,10 +391,11 @@ def _expected_value_changed(old: Check, new: Check) -> bool:
     return False
 
 
-def compare_checks(base: Unit, candidate: Unit, old: Facts, new: Facts, index: Index) -> tuple[list[Finding], list[tuple[Check, Check]]]:
+def compare_checks(base: Unit, candidate: Unit, old: Facts, new: Facts, index: Index,
+                   cases: int = 1) -> tuple[list[Finding], list[tuple[Check, Check]]]:
     """Return findings and the retained pairs."""
     findings: list[Finding] = []
-    kept, changed = match_checks(old.checks, new.checks)
+    kept, changed = match_checks(old.checks, new.checks, cases)
     retained_helpers = old.helpers & new.helpers | {h for h in old.helpers if _helper_moved(index, h, new.helpers)}
     for code, kind, before, after in changed:
         if before.origin and before.origin in retained_helpers and (after is None or after.origin):
@@ -361,19 +503,47 @@ def _helper_moved(index: Index, helper: str, present: set[str]) -> bool:
 
 # Units ------------------------------------------------------------------------------------------
 
-def compare_marks(base: Unit, candidate: Unit, before: list[Applied], after: list[Applied]) -> list[Finding]:
-    known = Counter(mark.key for mark in skip_marks(before))
-    findings = []
-    for mark in skip_marks(after):
+def _new_marks(before: list[Mark], after: list[Mark]) -> list[tuple[Mark, bool]]:
+    """Return marks without a counterpart, and whether each only replaces the condition of an existing one."""
+    known = Counter(mark.key for mark in before)
+    added = []
+    for mark in after:
         if known[mark.key]:
             known[mark.key] -= 1
+        else:
+            added.append(mark)
+    spare = []
+    for mark in before:
+        if known[mark.key]:
+            known[mark.key] -= 1
+            spare.append(mark)
+    result = []
+    for mark in added:
+        same = [m for m in spare if m.condition is not None and mark.condition is not None and
+                m.key.startswith("xfail:") == mark.key.startswith("xfail:") and m.options == mark.options]
+        if not same:
+            result.append((mark, False))
             continue
+        spare.remove(same[0])
+        old, new = applies(*same[0].condition), applies(*mark.condition)
+        if old is None or new is None:
+            result.append((mark, True))
+        elif not new <= old:  # it now also applies to other environments
+            result.append((mark, False))
+    return result
+
+
+def compare_marks(base: Unit, candidate: Unit, before: list[Applied], after: list[Applied], is_test: bool = True) -> list[Finding]:
+    findings = []
+    for mark, replaced in _new_marks(skip_marks(before), skip_marks(after)):
         own = mark.site == candidate.id
-        findings.append(_finding("AG003", base if own else None, candidate if own else None,
-                                 f"{mark.key.partition(':')[0]} marker added", span(base.node) if own else None, mark.span,
+        kind = mark.key.partition(":")[0]
+        findings.append(_finding("SKIP_CHANGED" if replaced else "AG003", base if own else None, candidate if own else None,
+                                 f"{kind} condition replaced" if replaced else f"{kind} marker added", span(base.node) if own else None, mark.span,
                                  mark.key, test=base.id if own else mark.site,
                                  file=base.module.path if own else mark.site.partition("::")[0]))
-    if candidate.condition and candidate.condition != base.condition:
+    # A helper that is missing under some condition fails loudly when it is called.
+    if candidate.condition and candidate.condition != base.condition and (is_test or candidate.implicit):
         findings.append(_finding("AG003", base, candidate, "test defined only under a condition", span(base.node),
                                  span(candidate.node), candidate.condition))
     return findings
@@ -481,6 +651,12 @@ def _case_names(marks: list[Applied]) -> list[list[str]]:
     return [p.key.split(",") for p in parameters(marks)]
 
 
+def _gained_cases(before: list[Applied], after: list[Applied]) -> int:
+    def runs(marks: list[Applied]) -> int:
+        return prod(len(p.cases) - p.skipped if p.cases is not None else 1 for p in parameters(marks))
+    return max(1, runs(after) // max(1, runs(before)))
+
+
 def _renamed_parameters(old_index: Index, new_index: Index, base: Unit, candidate: Unit,
                         before: list[Applied], after: list[Applied]) -> tuple[tuple[str, str], ...]:
     """Pairs of (new, old) for parameters that only changed their name."""
@@ -579,7 +755,7 @@ def compare_deselection(base: Unit, candidate: Unit, before: list[Applied], afte
 def compare_units(old_index: Index, new_index: Index, base: Unit, candidate: Unit, is_test: bool,
                   selection: frozenset[str] = frozenset()) -> list[Finding]:
     before, after = applied(old_index, base), applied(new_index, candidate)
-    findings = compare_marks(base, candidate, before, after)
+    findings = compare_marks(base, candidate, before, after, is_test)
     findings += compare_parameters(base, candidate, before, after)
     if is_test:
         findings += compare_decorators(base, candidate, before, after)
@@ -599,7 +775,7 @@ def compare_units(old_index: Index, new_index: Index, base: Unit, candidate: Uni
     if is_test and candidate.generator:
         new = replace(new, checks=[])  # pytest never runs the body of a generator test
         old = replace(old, checks=[]) if base.generator else old
-    changes, kept = compare_checks(base, candidate, old, new, new_index)
+    changes, kept = compare_checks(base, candidate, old, new, new_index, _gained_cases(before, after))
     findings += changes
     findings += compare_inline_skips(base, candidate, old, new)
     findings += compare_mocks(base, candidate, old, new)
@@ -639,8 +815,11 @@ def replaced_assertions(index: Index, base: Module, candidate: Module) -> list[F
     for qual, cls in candidate.classes.items():
         known = base.classes.get(qual)
         old = {*known.units, *known.assigned} if known is not None else set()
+        bases = {getattr(b, "attr", getattr(b, "id", "")) for b in cls.node.bases}
+        if "Protocol" in bases:
+            continue  # only describes methods to a type checker
         for name in sorted({*cls.units, *cls.assigned} - old):
-            if name not in ASSERTION_METHODS:
+            if name not in ASSERTION_METHODS or name in ("run", "__call__", "fail") and not bases:
                 continue
             checks = name in cls.units and facts_for(index, cls.units[name]).checks
             where = span(cls.units[name].node) if name in cls.units else span(cls.node)
@@ -680,10 +859,11 @@ def compare_modules(old_index: Index, new_index: Index, base: Module | None, can
             continue
         where = (before.lineno, before.end_lineno or before.lineno), (after[0].lineno, after[0].end_lineno or after[0].lineno)
         material = f"{name}|{dump(before, base.scope)}|{dump(after[0], candidate.scope)}"
-        marks_a = {m.key for m in skip_marks(_named_marks(base, before))}
-        marks_b = {m.key for m in skip_marks(_named_marks(candidate, after[0]))}
-        if marks_b - marks_a:
-            findings.append(_finding("AG003", None, None, "shared marker broadened", *where, material, **place))
+        marks = _new_marks(skip_marks(_named_marks(base, before)), skip_marks(_named_marks(candidate, after[0])))
+        if marks:
+            replaced = all(only_condition for _, only_condition in marks)
+            findings.append(_finding("SKIP_CHANGED" if replaced else "AG003", None, None,
+                                     "shared condition replaced" if replaced else "shared marker broadened", *where, material, **place))
         elif is_literal(before) and mentioned(name):
             cases_a, cases_b = elements(before, base.scope), elements(after[0], candidate.scope)
             listed = isinstance(before, (ast.List, ast.Tuple, ast.Set, ast.Dict)) and cases_a is not None

@@ -11,6 +11,7 @@ import pickle
 import sys
 from dataclasses import dataclass, field, replace
 from pathlib import Path
+from zlib import crc32
 
 from .assertions import facts_for
 from .evidence import Evidence, evidence
@@ -60,6 +61,7 @@ class PairTask:
     new_path: str
     tests: tuple[tuple[str, str], ...]
     helpers: tuple[tuple[str, str], ...]
+    similar: bool = False  # the tests were matched because most of their lines are equal
 
 
 class Comparer:
@@ -143,7 +145,11 @@ class Comparer:
             old, new = self.units(self.old, before)[position], self.units(self.new, after)[position]
             pairs = [(old[a], new[b]) for a, b in ids]
             for a, b in pairs:
-                result.findings += self._pair(a, b, same, position == 0)
+                found = self._pair(a, b, same, position == 0)
+                if task.similar and not found:  # a test never disappears without a word
+                    found = [Finding("TEST_REWRITTEN", file=a.module.path, test=a.id, kind="test replaced by a similar one", baseline=span(a.node),
+                                     candidate=span(b.node), candidate_file=b.module.path, material=f"{a.digest}|{b.digest}")]
+                result.findings += found
             if position == 0:
                 self._offer(result, pairs)
         return result
@@ -246,7 +252,8 @@ def work() -> None:
 
 def _stub(key: str, unit: Unit) -> Stub:
     where = span(unit.owner.node) if unit.inherited and unit.owner is not None else span(unit.node)
-    return Stub(key, key.partition("::")[0], unit.name, unit.structure, unit.digest, where)
+    lines = frozenset(crc32(text) for line in unit.source.splitlines() if len(text := line.strip()) > 3 and not text.startswith((b"def ", b"#")))
+    return Stub(key, key.partition("::")[0], unit.name, unit.structure, unit.digest, where, lines=lines)
 
 
 def _dynamic(before: Module | None, after: Module | None) -> list[Finding]:

@@ -6,7 +6,7 @@ from collections import Counter
 
 from .compare import ChangeResult, Comparer, HelperStub, PairTask
 from .evidence import Evidence
-from .matching import Stub, match
+from .matching import Stub, match, similar
 from .model import Finding, Result
 from .pyindex import digest
 from .settings import compare_settings, patterns_for
@@ -36,18 +36,18 @@ def scan(snap: Snapshot, result: Result, waivers: list[dict]) -> None:
     helper_pairs, helper_findings = _helpers(comparer, parts, renamed)
     findings += helper_findings
 
-    tasks: dict[tuple[str, str], tuple[list, list]] = {}
-    for position, pairs in ((0, matches.pairs), (1, helper_pairs)):
-        for old, new in pairs:
-            files = old.partition("::")[0], new.partition("::")[0]
-            tasks.setdefault(files, ([], []))[position].append((old, new))
-    extras = comparer.run([PairTask(*files, tuple(tests), tuple(helpers)) for files, (tests, helpers) in tasks.items()])
-    offers = _offers([*parts, *extras], [new_tests[key] for key in matches.added])
+    extras = comparer.run(_tasks(matches.pairs, helper_pairs))
+    added = [new_tests[key] for key in matches.added]
+    offers = _offers([*parts, *extras], added)
+    missing = [old_tests[key] for key in matches.removed if not _absorbed(old_tests[key], offers, renamed)]
+    moved = dict(similar(missing, added, renamed))
+    if moved:
+        extras += comparer.run(_tasks(list(moved.items()), [], similar=True))
+        offers = _offers([*parts, *extras], added)
     for extra in extras:
         findings += extra.findings
     findings = [f for f in findings if f.lost is None or not _still_checked(f, offers, renamed)]
-    findings += [_missing("AG004", old_tests[key], "test removed") for key in matches.removed
-                 if not _absorbed(old_tests[key], offers, renamed)]
+    findings += [_missing("AG004", stub, "test removed") for stub in missing if stub.id not in moved]
     findings += _data_files(snap)
 
     result.findings = _fingerprint(findings)
@@ -56,6 +56,15 @@ def scan(snap: Snapshot, result: Result, waivers: list[dict]) -> None:
             finding.disposition = "block" if finding.code in snap.profile.block else "review"
     counts = apply_waivers(waivers, result.findings)
     _scope(snap, result, sum(part.compared for part in parts) + len(matches.pairs), len(matches.added), counts)
+
+
+def _tasks(tests: list[tuple[str, str]], helpers: list[tuple[str, str]], similar: bool = False) -> list[PairTask]:
+    tasks: dict[tuple[str, str], tuple[list, list]] = {}
+    for position, pairs in ((0, tests), (1, helpers)):
+        for old, new in pairs:
+            files = old.partition("::")[0], new.partition("::")[0]
+            tasks.setdefault(files, ([], []))[position].append((old, new))
+    return [PairTask(*files, tuple(tests), tuple(helpers), similar) for files, (tests, helpers) in tasks.items()]
 
 
 def _offers(parts: list[ChangeResult], added: list[Stub]) -> dict[str, list[Evidence]]:
@@ -69,7 +78,8 @@ def _offers(parts: list[ChangeResult], added: list[Stub]) -> dict[str, list[Evid
 
 def _still_checked(finding: Finding, offers: dict[str, list[Evidence]], renamed: dict[str, str]) -> bool:
     key, setup = finding.lost
-    return setup is not None and any(o.covers(key, setup) for o in offers.get(renamed.get(finding.file, finding.file), ()))
+    files = {renamed.get(finding.file, finding.file), finding.candidate_file}
+    return setup is not None and any(o.covers(key, setup) for file in files for o in offers.get(file, ()))
 
 
 def _absorbed(stub: Stub, offers: dict[str, list[Evidence]], renamed: dict[str, str]) -> bool:

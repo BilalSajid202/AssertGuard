@@ -9,6 +9,7 @@ import ast
 import copy
 import hashlib
 import re
+import string
 import sys
 import warnings
 from collections.abc import Iterable, Iterator
@@ -106,6 +107,10 @@ def dump(node, scope=None, depth: int = 0) -> str:
             node.func.id in _BUILDERS:
         node = _BUILDERS[node.func.id](node.args[0].elt, node.args[0].generators)
         kind = type(node)
+    elif kind is ast.Call and type(node.func) is ast.Attribute and node.func.attr == "format" or \
+            kind is ast.BinOp and type(node.op) is ast.Mod:
+        node = _as_fstring(node)
+        kind = type(node)
     if kind in _COMPREHENSIONS:
         scope = _comprehension_scope(node, scope, depth)
     if kind is list:
@@ -118,10 +123,54 @@ def dump(node, scope=None, depth: int = 0) -> str:
     if not fields:
         return kind.__name__ + "()"
     values = [getattr(node, name, None) for name in fields]
+    if kind is ast.ClassDef and len(node.bases) == 1 and getattr(node.bases[0], "id", "") == "object":
+        values[fields.index("bases")] = []
     if kind in _DOCUMENTED:
         position = fields.index("body")
         values[position] = strip_docstring(values[position])
     return f"{kind.__name__}({','.join([dump(value, scope, depth) for value in values])})"
+
+
+def _as_fstring(node):
+    """Return simple ``str.format`` calls and ``%s`` formatting as the f-string that means the same."""
+    text = node.func.value if isinstance(node, ast.Call) else node.left
+    if not isinstance(text, ast.Constant) or not isinstance(text.value, str):
+        return node
+    values: list[ast.expr] = []
+
+    def add(literal: str, value=None) -> None:
+        if literal:
+            if values and isinstance(values[-1], ast.Constant):
+                literal = values.pop().value + literal
+            values.append(ast.Constant(literal))
+        if value is not None:
+            values.append(ast.FormattedValue(value, -1, None))
+    if isinstance(node, ast.BinOp):
+        parts = text.value.split("%s")
+        single = [node.right] if isinstance(node.right, (ast.Constant, ast.JoinedStr)) else []  # any other value could be a tuple
+        given = node.right.elts if isinstance(node.right, ast.Tuple) else single
+        if len(parts) != len(given) + 1 or any("%" in part for part in parts) or any(isinstance(g, ast.Starred) for g in given):
+            return node
+        for part, value in zip(parts, [*given, None]):
+            add(part, value)
+        return ast.JoinedStr(values)
+    named = {k.arg: k.value for k in node.keywords}
+    if None in named or any(isinstance(a, ast.Starred) for a in node.args):
+        return node
+    automatic = 0
+    try:
+        for literal, place, spec, conversion in string.Formatter().parse(text.value):
+            if spec or conversion:
+                return node
+            if place is None:
+                add(literal)
+                continue
+            if not place:
+                place, automatic = str(automatic), automatic + 1
+            add(literal, node.args[int(place)] if place.isdecimal() else named[place])
+    except (ValueError, KeyError, IndexError):
+        return node
+    return ast.JoinedStr(values)
 
 
 def _comprehension_scope(node, scope, depth: int) -> Scope:

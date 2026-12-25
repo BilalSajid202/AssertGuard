@@ -50,6 +50,10 @@ ADVISORIES: dict[str, Entry] = {
                                   "Read the decorator and confirm it does not skip the test or hide failures."),
     "FIXTURE_CHANGED": Entry(REVIEW, "A fixture changed, so unchanged assertions may check different behavior.",
                              "Review the fixture together with the tests that use it."),
+    "TEST_REWRITTEN": Entry(REVIEW, "A missing test was matched to a new test that is similar but not equal.",
+                            "Compare the two tests and confirm that the setup still covers the same requirement."),
+    "SKIP_CHANGED": Entry(REVIEW, "The condition of an existing skip or expected-failure marker was replaced by another one.",
+                          "Confirm the test still runs wherever it ran before."),
 }
 
 REPLAY_FINDINGS: dict[str, Entry] = {

@@ -20,6 +20,7 @@ class Stub:
     span: tuple[int, int]
     checks: bool = False  # known only for files that exist in both snapshots
     evidence: Evidence | None = None
+    lines: frozenset[int] = frozenset()  # checksums of the source lines, to recognize edited moves
 
 
 @dataclass
@@ -28,6 +29,38 @@ class Matches:
     ambiguous: list[str] = field(default_factory=list)
     removed: list[str] = field(default_factory=list)
     added: list[str] = field(default_factory=list)
+
+
+def similar(removed: list[Stub], added: list[Stub], renamed: dict[str, str]) -> list[tuple[str, str]]:
+    """Pair missing tests with new ones that contain most of their lines.
+
+    A pair is compared like any other, so whatever the new test does not check is still reported.
+    """
+    by_line: dict[int, list[Stub]] = defaultdict(list)
+    for stub in added:
+        for line in stub.lines:
+            by_line[line].append(stub)
+    scored = []
+    for old in removed:
+        shared: dict[str, int] = defaultdict(int)
+        targets: dict[str, Stub] = {}
+        for line in old.lines:
+            for new in by_line.get(line, ())[:200]:
+                shared[new.id] += 1
+                targets[new.id] = new
+        for key, count in shared.items():
+            new = targets[key]
+            same_name, same_file = new.name == old.name, new.path == renamed.get(old.path, old.path)
+            share = count / len(old.lines)
+            if share >= 0.5 and (same_name or same_file and share >= 0.6 and count >= 2):
+                scored.append((-share, not same_name, not same_file, old.id, key))
+    pairs: dict[str, str] = {}
+    used: set[str] = set()
+    for *_, old, new in sorted(scored):
+        if old not in pairs and new not in used:
+            pairs[old] = new
+            used.add(new)
+    return list(pairs.items())
 
 
 def match(base: dict[str, Stub], candidate: dict[str, Stub], renamed: dict[str, str]) -> Matches:

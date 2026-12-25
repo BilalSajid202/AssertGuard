@@ -46,6 +46,17 @@ The profile's `block` list decides which rules block. Without a `block` list the
 - AG010 also covers options that stop pytest from running tests, such as `--collect-only`.
 - A test may be split, merged into parameters, renamed, or moved into or out of a class. It is not reported
   when the same file still makes the same checks with the same resolved inputs and setup, unconditionally.
+- An assertion counts as replaced, not removed, when the same test gained one new assertion that is at least
+  as strict and about the same function, attribute or expected value. This is AG008 and needs a review.
+  One new assertion replaces one old one, or as many as the test gained parameter cases.
+- `assert text in str(error)` that moves into `match=` of the same `pytest.raises` is not reported. An exact
+  comparison that does so is AG002, because `match` only searches for a pattern.
+- A missing test is compared with the most similar new test when that contains at least half of its lines
+  under the same name, or 60% in the same file. Every check it lacks is reported. When nothing else is
+  reported, TEST_REWRITTEN is, so a test never disappears silently this way.
+- When the condition of a skip changes, the scan works out on which platforms, Python versions and
+  implementations it applies. It blocks if the test is now skipped in more of them, reports nothing if in the
+  same or fewer, and asks for a review (SKIP_CHANGED) if the condition depends on anything else.
 
 ## Advisory findings
 
@@ -57,6 +68,8 @@ These need review and never block. They can be waived like a rule.
 | ASSERTION_GUARDED | An existing assertion now runs only under an added condition. | Confirm the condition always holds when the requirement applies. |
 | DECORATOR_UNRESOLVED | A new decorator on an existing test could not be resolved. | Read the decorator and confirm it does not skip the test or hide failures. |
 | FIXTURE_CHANGED | A fixture changed, so unchanged assertions may check different behavior. | Review the fixture together with the tests that use it. |
+| SKIP_CHANGED | The condition of an existing skip or expected-failure marker was replaced by another one. | Confirm the test still runs wherever it ran before. |
+| TEST_REWRITTEN | A missing test was matched to a new test that is similar but not equal. | Compare the two tests and confirm that the setup still covers the same requirement. |
 
 ## Replay findings
 

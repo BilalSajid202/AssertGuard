@@ -267,6 +267,8 @@ class Mark:
     key: str
     span: tuple[int, int]
     site: str = ""
+    condition: tuple[ast.AST, Scope] | None = field(default=None, compare=False)  # of a skipif, skipIf or xfail
+    options: str = ""  # further arguments of an xfail
 
 
 @dataclass(frozen=True)
@@ -467,18 +469,23 @@ class Extractor:
     def _fails(self, node: ast.stmt) -> bool:
         if isinstance(node, ast.Raise):
             return _last(node.exc.func if isinstance(node.exc, ast.Call) else node.exc) == "AssertionError"
+        if isinstance(node, ast.Assert):
+            known, value = constant(node.test)
+            return known and not value
         return isinstance(node, ast.Expr) and isinstance(node.value, ast.Call) and self.module.dotted(node.value.func) in ("pytest.fail", "self.fail")
 
     def _with(self, node, ctx: _Context) -> bool:
         inner, absorbs = ctx, False
-        for item in node.items:
+        for position, item in enumerate(node.items, 1):
             call = item.context_expr
             name = (self.module.dotted(call.func) or _last(call.func)) if isinstance(call, ast.Call) else ""
             last = name.rpartition(".")[2]
             if last in ("raises", "assertRaises", "assertRaisesRegex", "warns", "assertWarns", "assertWarnsRegex",
                         "deprecated_call", "assertLogs", "assertNoLogs"):
                 absorbs = absorbs or "aises" in last
-                inner = self._expects(node, call, last, node.body, ctx, inner)
+                # ``with a, b:`` means the same as ``with a:`` around ``with b:``.
+                rest = [type(node)(node.items[position:], node.body)] if node.items[position:] else node.body
+                inner = self._expects(node, call, last, rest, ctx, inner)
             elif last == "suppress" and name in ("contextlib.suppress", "suppress"):
                 absorbs = True
                 names = frozenset(_last(a) for a in call.args)
@@ -511,6 +518,8 @@ class Extractor:
             self.scan(argument, ctx)
         if kind == "raises" and body and isinstance(body[0], ast.Raise):
             return inner  # the block raises the exception itself
+        if kind == "warns" and call.args and constant(expected) == (True, None):
+            return inner  # only records warnings
         self.add([(kind, subject, expected)], node, ctx)
         pattern = next((k.value for k in call.keywords if k.arg in ("match", "expected_regex")), None)
         if last.endswith("Regex") and len(call.args) > 1:
@@ -539,6 +548,13 @@ class Extractor:
         return False
 
     def _try(self, node, ctx: _Context) -> bool:
+        if len(node.handlers) == 1 and node.handlers[0].type is not None and len(node.orelse) == 1 and self._fails(node.orelse[0]) and \
+                not node.finalbody and isinstance(node, ast.Try):
+            # Without the exception the else branch fails, so this is ``with pytest.raises(...)`` in long form.
+            handler = node.handlers[0]
+            self.add([("raises", ast.Module(node.body, []), handler.type)], node, ctx)
+            self.block(node.body, ctx)
+            return self.block(handler.body, ctx)
         inner = ctx
         for handler in node.handlers:
             types = handler.type.elts if isinstance(handler.type, ast.Tuple) else [handler.type]
@@ -634,6 +650,11 @@ class Extractor:
             rest = args[3:] if last == "assertRaisesRegex" else args[2:]
             if last != "assertRaisesRegex" or len(args) > 2:
                 called = ast.Expr(ast.Call(function, rest, [k for k in node.keywords if k.arg != "match"]))
+                if isinstance(function, ast.Constant) and isinstance(function.value, str):  # the source text form of old pytest versions
+                    try:
+                        called = ast.parse(function.value).body[0]
+                    except (SyntaxError, ValueError, IndexError):
+                        pass
                 kind = "warns" if "arns" in last else "raises"
                 self.add([(kind, ast.Module([called], []), args[0])], node, ctx)
                 if last == "assertRaisesRegex":
@@ -858,17 +879,24 @@ def skip_marks(marks: list[Applied]) -> list[Mark]:
             continue
         arguments = [] if mark.call is None else [
             *mark.call.args, *(k.value for k in mark.call.keywords if k.arg not in ("reason", "msg"))]
+        where, options = None, ""
         if mark.last in ("skip", "expectedFailure"):
             condition = ""
         else:
             if mark.last in ("skipIf", "skipUnless"):
                 arguments = arguments[:1]
-            if arguments and constant(arguments[0]) == (True, mark.last == "skipUnless"):
+            known, value = constant(arguments[0]) if arguments else (False, None)
+            if known and bool(value) == (mark.last == "skipUnless"):
                 continue
+            stated = [*mark.call.args[:1], *(k.value for k in mark.call.keywords if k.arg == "condition")] if mark.call is not None else []
+            if not known and len(stated) == 1:
+                options = "".join(dump(a, mark.module.scope) for a in arguments if a is not stated[0])
+                node = ast.UnaryOp(ast.Not(), arguments[0]) if mark.last == "skipUnless" else arguments[0]
+                where = node, mark.module.scope
             condition = "".join(dump(a, mark.module.scope) for a in arguments)
             if mark.last == "xfail" and mark.call is not None:
                 condition += "".join(f"{k.arg};" for k in mark.call.keywords if k.arg != "reason")
-        result.append(Mark(f"{mark.last}:{condition}", mark.span, mark.site))
+        result.append(Mark(f"{mark.last}:{condition}", mark.span, mark.site, where, options))
     return result
 
 
