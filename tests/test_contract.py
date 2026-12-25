@@ -150,9 +150,7 @@ def test_invalid_profiles_are_rejected_without_effects(tool, repo, raw):
     repo.commit()
     before = sorted(os.listdir(repo.path))
     tool.put("profiles/review.json", raw)
-    done = tool.run("scan", "--profile", "review", "--format", "json", "--summary-only")
-    assert check_summary(done.stdout, done.returncode, "scan") == "INVALID"
-    assert json.loads(done.stdout)["codes"] == ["PROFILE_INVALID"]
+    assert tool.scan("--summary-only", code=2)["codes"] == ["PROFILE_INVALID"]
     assert sorted(os.listdir(repo.path)) == before
 
 

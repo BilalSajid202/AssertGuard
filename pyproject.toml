@@ -35,3 +35,11 @@ testpaths = ["tests"]
 norecursedirs = ["labeled", "data"]
 addopts = "-ra --strict-markers"
 markers = ["container: needs a local container engine and a staged image"]
+
+[tool.ruff]
+line-length = 150
+exclude = ["tests/labeled"]
+
+[tool.ruff.lint]
+select = ["E", "F", "B", "I"]
+ignore = ["B905", "B007", "E741"]

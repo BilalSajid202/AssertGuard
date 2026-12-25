@@ -256,7 +256,7 @@ def capture(git: Git, profile: Profile, *, everything: bool = False) -> Snapshot
     if len(bases) > 1:
         raise Stop("MERGE_BASE_AMBIGUOUS")
     base_tree = git.tree(bases[0])
-    head_tree = git.tree(head_commit)
+    head_tree = base_tree if head_commit == bases[0] else git.tree(head_commit)
     gaps: list[Finding] = []
 
     def wanted(path: str) -> bool:
