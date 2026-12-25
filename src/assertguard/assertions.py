@@ -756,7 +756,7 @@ def mock_target(name: str, node: ast.Call) -> tuple[str, str] | None:
 
 
 def facts_for(index: Index, unit: Unit, renamed: tuple[tuple[str, str], ...] = ()) -> Facts:
-    """Extract the facts of a unit once. ``renamed`` gives parameters their name in the baseline."""
+    """Extract the facts of a unit once. ``renamed`` gives parameters and variables their name in the baseline."""
     known = unit.__dict__.setdefault("_facts", {})
     cached = known.get(renamed)
     if cached is None:
@@ -764,7 +764,7 @@ def facts_for(index: Index, unit: Unit, renamed: tuple[tuple[str, str], ...] = (
         if renamed:
             names = {new: (ast.Name(old, ast.Load()), None) for new, old in renamed}
             surface = Scope(names, set())
-            resolved = unit.scope.with_values(names)
+            resolved = unit.scope.with_values({name: value for name, value in names.items() if name not in unit.scope.values})
         cached = Facts()
         cls = unit.owner or unit.cls
         offset = getattr(unit.node, "line_offset", 0)

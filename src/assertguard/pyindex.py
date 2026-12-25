@@ -403,9 +403,13 @@ class Unit:
             args = copy.copy(args)
             args.args = args.args[1:]
         # Local variables count by position, so renaming them keeps the identity.
-        local = [name for name in self.scope.order if name not in self.parameters and name not in self.home.imports]
-        names = Scope({name: (ast.Name(f"#{position}", ast.Load()), None) for position, name in enumerate(local)}, set())
+        names = Scope({name: (ast.Name(f"#{position}", ast.Load()), None) for position, name in enumerate(self.locals)}, set())
         return digest(dump([type(node).__name__, args, strip_docstring(node.body), node.decorator_list], names))
+
+    @cached_property
+    def locals(self) -> list[str]:
+        """Local variables in the order of their first binding."""
+        return [name for name in self.scope.order if name not in self.parameters and name not in self.home.imports]
 
     @cached_property
     def digest(self) -> str:

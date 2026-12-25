@@ -12,6 +12,7 @@ changed literal, a weakened check or a renamed variable.
 from __future__ import annotations
 
 import argparse
+import ast
 import hashlib
 import json
 import math
@@ -87,6 +88,15 @@ def percentile(values: list[float], share: float) -> float:
     return sorted(values)[math.ceil(share * len(values)) - 1]
 
 
+def reference(directory: Path) -> float:
+    """Seconds to parse the fixture once without AssertGuard. It shows how fast the machine was at that moment."""
+    sources = [path.read_bytes() for path in sorted((directory / "repo/tests").rglob("*.py"))]
+    started = time.perf_counter()
+    for source in sources:
+        ast.parse(source)
+    return round(time.perf_counter() - started, 2)
+
+
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--warmups", type=int, default=5)
@@ -98,6 +108,7 @@ def main() -> None:
         fixture, home = build(directory)
         env = {**os.environ, "APPDATA": home, "XDG_CONFIG_HOME": home, "HOME": home}
         command = [sys.executable, "-P", "-m", "assertguard", "scan", "--profile", "review", "--format", "json", "--summary-only"]
+        parse_before = reference(directory)
         times, summaries = [], set()
         for number in range(args.warmups + args.runs):
             started = time.perf_counter()
@@ -105,13 +116,15 @@ def main() -> None:
             if number >= args.warmups:
                 times.append(time.perf_counter() - started)
             summaries.add(done.stdout)
+        parse_after = reference(directory)
     if len(summaries) != 1:
         raise SystemExit("results differ between runs")
     record = {
         "fixture": fixture, "warmups": args.warmups, "runs": args.runs, "python": platform.python_version(), "platform": platform.platform(),
         "cpus": len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else os.cpu_count(), "seconds": [round(t, 3) for t in times],
         "median": round(statistics.median(times), 3), "p95": round(percentile(times, 0.95), 3), "limit": 5.0,
-        "within_limit": percentile(times, 0.95) <= 5.0, "result": json.loads(summaries.pop()),
+        "within_limit": percentile(times, 0.95) <= 5.0, "reference_parse_seconds": [parse_before, parse_after],
+        "result": json.loads(summaries.pop()),
     }
     try:
         import resource

@@ -592,6 +592,9 @@ def compare_units(old_index: Index, new_index: Index, base: Unit, candidate: Uni
     if (base.inherited or candidate.inherited) and base.defined == candidate.defined:
         return findings  # the defining function is compared once, on its own
     renamed = _renamed_parameters(old_index, new_index, base, candidate, before, after) if base.parameters != candidate.parameters else ()
+    if not renamed and base.scope.order != candidate.scope.order and base.structure == candidate.structure:
+        # The functions are equal except for the names of local variables.
+        renamed = tuple((new, old) for new, old in zip(candidate.locals, base.locals) if new != old)
     old, new = facts_for(old_index, base), facts_for(new_index, candidate, renamed)
     if is_test and candidate.generator:
         new = replace(new, checks=[])  # pytest never runs the body of a generator test
@@ -603,7 +606,7 @@ def compare_units(old_index: Index, new_index: Index, base: Unit, candidate: Uni
     if not any(f.code in ("AG005", "AG007", "AG008") for f in findings):  # one finding explains a changed input
         findings += _compare_inputs(base, candidate, kept, new, new_index)
     findings += compare_handlers(base, candidate, old, new)
-    if base.fixture is not None and not findings and base.digest != candidate.digest:
+    if base.fixture is not None and not findings and base.structure != candidate.structure:
         findings.append(_finding("FIXTURE_CHANGED", base, candidate, "fixture changed", span(base.node), span(candidate.node), base.digest))
     return findings
 
@@ -653,6 +656,8 @@ def compare_modules(old_index: Index, new_index: Index, base: Module | None, can
     new = module_facts(new_index, candidate)
     place = {"file": candidate.path, "test": candidate.path}
     findings = compare_inline_skips(None, None, old, new, **place)
+    if base is None and new_index.patterns.file(candidate.path):  # a new test file can only skip its own new tests
+        findings = [f for f in findings if f.kind.startswith("exit")]
     findings += compare_handlers(None, None, old, new, **place)
     known = Counter(m.name for m in old.mocks if m.style == "patch")
     for mock in new.mocks:
