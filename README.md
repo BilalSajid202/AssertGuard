@@ -30,10 +30,14 @@ dependencies, never contacts a network and never runs repository code during a s
 Exit codes: 0 PASS, 1 FAIL, 2 INVALID, 3 INCOMPLETE, 4 ERROR, 5 REVIEW, 130 interrupted.
 Only exit 0 for the exact operation and scope requested is success.
 
+**Status: beta.** On open-source projects it had never seen, 43% of the blocking reports were false alarms.
+Use it as advice for a reviewer, not as a required check. See the
+[benchmark record](https://github.com/BilalSajid202/AssertGuard/blob/main/docs/BENCHMARK.md).
+
 ## Start
 
-1. Install the wheel into a virtual environment. See [Operations](docs/OPERATIONS.md) for the offline bundle.
-2. Copy [examples/profiles/review.json](examples/profiles/review.json) to your profile directory:
+1. Install the wheel into a virtual environment. See [Operations](https://github.com/BilalSajid202/AssertGuard/blob/main/docs/OPERATIONS.md) for the offline bundle.
+2. Copy [examples/profiles/review.json](https://github.com/BilalSajid202/AssertGuard/blob/main/examples/profiles/review.json) to your profile directory:
    `%APPDATA%\assertguard\profiles\` on Windows, `~/.config/assertguard/profiles/` on Linux,
    `~/Library/Application Support/assertguard/profiles/` on macOS.
 3. Run `assertguard scan --profile review` in the work tree.
@@ -42,10 +46,10 @@ The policy lives outside the repository on purpose. A change under review cannot
 
 ## Documents
 
-- [Operations](docs/OPERATIONS.md): installation, profiles, waivers, the runner, recovery, limitations
-- [Rule catalog](docs/RULES.md)
-- [Acceptance record](docs/ACCEPTANCE.md) and [benchmark record](docs/BENCHMARK.md)
-- [Specification](AssertGuard-SRS.md) and [implementation plan](docs/PLAN.md)
+- [Operations](https://github.com/BilalSajid202/AssertGuard/blob/main/docs/OPERATIONS.md): installation, profiles, waivers, the runner, recovery, limitations
+- [Rule catalog](https://github.com/BilalSajid202/AssertGuard/blob/main/docs/RULES.md)
+- [Acceptance record](https://github.com/BilalSajid202/AssertGuard/blob/main/docs/ACCEPTANCE.md) and [benchmark record](https://github.com/BilalSajid202/AssertGuard/blob/main/docs/BENCHMARK.md)
+- [Specification](https://github.com/BilalSajid202/AssertGuard/blob/main/AssertGuard-SRS.md) and [implementation plan](https://github.com/BilalSajid202/AssertGuard/blob/main/docs/PLAN.md)
 
 ## Development
 
@@ -57,3 +61,7 @@ python -m venv .venv
 
 Container tests need a local Docker engine and an image with Python and pytest, named by
 `ASSERTGUARD_TEST_IMAGE` (default `assertguard-dev:3.12`). They are skipped when it is missing.
+
+## License
+
+[MIT](https://github.com/BilalSajid202/AssertGuard/blob/main/LICENSE)

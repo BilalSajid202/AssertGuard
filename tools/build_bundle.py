@@ -35,7 +35,7 @@ def build_wheel(target: Path) -> Path:
     with tempfile.TemporaryDirectory() as temporary:
         source = Path(temporary) / "source"
         shutil.copytree(ROOT / "src" / "assertguard", source / "src" / "assertguard", ignore=shutil.ignore_patterns("__pycache__"))
-        for name in ("pyproject.toml", "README.md"):
+        for name in ("pyproject.toml", "README.md", "LICENSE"):
             shutil.copy(ROOT / name, source / name)
         env = {**os.environ, "SOURCE_DATE_EPOCH": git("log", "-1", "--format=%ct"), "PIP_NO_INDEX": "1"}
         subprocess.run([sys.executable, "-m", "pip", "wheel", "--quiet", "--disable-pip-version-check", "--no-deps", "--no-build-isolation",
@@ -57,6 +57,7 @@ def main() -> None:
     (bundle / "release" / "requirements.lock").write_bytes(lock.encode())
     for source, target in (("integrations", "skills"), ("examples", "examples"), ("docs", "docs")):
         shutil.copytree(ROOT / source, bundle / target)
+    shutil.copy(ROOT / "LICENSE", bundle / "LICENSE")
     shutil.copy(ROOT / "docs" / "LICENSES.md", bundle / "release" / "LICENSES.md")
     files = sorted(p for p in bundle.rglob("*") if p.is_file())
     inventory = {"product": "assertguard", "version": __version__, "commit": git("rev-parse", "HEAD"),

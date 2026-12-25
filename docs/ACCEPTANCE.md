@@ -2,7 +2,7 @@
 
 | | |
 | --- | --- |
-| Candidate | AssertGuard 1.0.0, engine at commit `ee6c85d` (tree `src` = `31fde35`) |
+| Candidate | AssertGuard 0.9.0 (beta), measured under the number 1.0.0 before the version was changed. Engine at commit `ee6c85d` (tree `src` = `31fde35`) |
 | Date | 2026-12-25 |
 | Recorded by | The implementer (Claude Code). **No independent reviewer has signed this record.** |
 | Automated result | Windows 11, Python 3.12: 976 passed, 2 skipped. Linux, Python 3.11, 3.12, 3.13 and 3.14: 952 passed, 2 skipped each. |
@@ -65,4 +65,5 @@ settings or Git itself. 43 of them passed the scanner when first tried. All are 
 3. **Speed.** The full benchmark failed on the test laptop (p95 of 5.60 s). It has to pass on the reference machine: four-core Linux with 16 GiB.
 4. **Live acceptance** of the two skills in Claude Code and Codex.
 5. **Platforms**: macOS arm64, Windows with Python 3.11 and 3.14, a glibc Linux host including replay.
-6. **License.** The owner has to choose one. See [LICENSES.md](LICENSES.md).
+
+The license is settled: the owner chose MIT on 2026-12-26.

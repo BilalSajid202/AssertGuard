@@ -15,8 +15,8 @@ Stage these on the machine beforehand. AssertGuard never downloads anything.
 Compare `release/SHA256SUMS` with a copy obtained through a trusted channel first.
 
 ```text
-python -m venv assertguard-1.0.0
-assertguard-1.0.0/bin/python -m pip --isolated install --no-index --find-links ./wheelhouse --require-hashes -r ./release/requirements.lock
+python -m venv assertguard-0.9.0
+assertguard-0.9.0/bin/python -m pip --isolated install --no-index --find-links ./wheelhouse --require-hashes -r ./release/requirements.lock
 assertguard --version
 assertguard --help
 ```

@@ -9,6 +9,7 @@ import shutil
 import subprocess
 import sys
 import venv
+import zipfile
 from pathlib import Path
 
 import pytest
@@ -125,11 +126,21 @@ def test_bundle_inventory_and_checksums(bundle):
         assert hashlib.sha256((bundle / name).read_bytes()).hexdigest() == digest
     present = {p.relative_to(bundle).as_posix() for p in bundle.rglob("*") if p.is_file()}
     assert present - set(listed) == {"release/SHA256SUMS"}
-    for name in ("release/requirements.lock", "release/inventory.json", "release/LICENSES.md", "docs/RULES.md", "docs/OPERATIONS.md",
+    for name in ("LICENSE", "release/requirements.lock", "release/inventory.json", "release/LICENSES.md", "docs/RULES.md", "docs/OPERATIONS.md",
                  "examples/profiles/review.json", "skills/claude-code/.claude/skills/audit-tests/SKILL.md",
                  "skills/codex/.agents/skills/audit-tests/SKILL.md", "skills/codex/.agents/skills/audit-tests/agents/openai.yaml"):
         assert name in listed
     assert json.loads((bundle / "release/inventory.json").read_text())["runtime_dependencies"] == []
+
+
+def test_package_metadata_names_the_license_and_has_no_relative_links(bundle):
+    with zipfile.ZipFile(next((bundle / "wheelhouse").iterdir())) as wheel:
+        names = wheel.namelist()
+        metadata = wheel.read(next(n for n in names if n.endswith(".dist-info/METADATA"))).decode()
+    assert "\nLicense-Expression: MIT\n" in metadata.replace("\r\n", "\n")
+    assert any(n.endswith(".dist-info/licenses/LICENSE") for n in names)
+    # PyPI shows the readme without the repository around it.
+    assert re.findall(r"\]\((?!https://)[^)]*\)", metadata) == []
 
 
 def test_documented_installation_and_use(bundle, tool, repo, tmp_path):
