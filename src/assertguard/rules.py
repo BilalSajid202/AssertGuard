@@ -7,8 +7,9 @@ from __future__ import annotations
 
 import ast
 import builtins
+import re
 from collections import Counter
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from difflib import SequenceMatcher
 from math import prod
 
@@ -60,6 +61,9 @@ _BLOCK_CHECKS = ("raises", "warns", "logs")
 _EXACT = frozenset({"eq", "is", "unordered", "approx", "raises", "raises-match", "warns", "logs"})
 _TRANSPARENT = frozenset({"len", "str", "list", "sorted", "getattr", "set", "type", "repr", "tuple", "dict", "int", "bool", "any", "all", "next",
                           "iter", "sum", "min", "max", "bytes", "float", "abs", "isinstance", "hasattr", "frozenset", "round"})
+
+
+_IDENTIFIER = re.compile(r"(?<=\bN\()[^()]*(?=\))|(?<=,)\w+(?=\))")  # in the text that ``dump`` returns
 
 
 def _strength(op: str) -> int:
@@ -137,7 +141,13 @@ def _rewritten(old: Check, new: Check) -> bool:
     if (old.re == new.re or old.e == new.e) and any(_akin(a, b) for a in _leaves(old) for b in _leaves(new)):
         return True
     shared = (_mentioned(old) & _mentioned(new)) - {"self", "cls"}
+    if old.op == new.op and shared and _shape(old) == _shape(new):
+        return True  # only names differ
     return bool(shared) and (old.re == new.re or 10 * len(before & after) >= 7 * len(before))
+
+
+def _shape(check: Check) -> tuple[str, str]:
+    return _IDENTIFIER.sub("", check.s), _IDENTIFIER.sub("", check.e)
 
 
 def _mentioned(check: Check) -> set[str]:
@@ -265,12 +275,14 @@ def _weaker(a: Check, b: Check) -> int:
     return 0
 
 
-def match_checks(base: list[Check], candidate: list[Check],
-                 cases: int = 1) -> tuple[list[tuple[Check, Check]], list[tuple[str, str, Check, Check | None]]]:
+def match_checks(base: list[Check], candidate: list[Check], cases: int | dict[int, int] = 1,
+                 used: Counter | None = None) -> tuple[list[tuple[Check, Check]], list[tuple[str, str, Check, Check | None]]]:
     """Return retained pairs and (code, kind, before, after) for everything else.
 
-    ``cases`` is how often the candidate test now runs with different parameters.
+    ``cases`` is how often the candidate test now runs with different parameters, or how many checks each
+    candidate check can stand for by its identity. ``used`` counts how many each one stood for.
     """
+    used = Counter() if used is None else used
     left, right = list(base), list(candidate)
     kept: list[tuple[Check, Check]] = []
     changed: list[tuple[str, str, Check, Check | None]] = []
@@ -278,8 +290,11 @@ def match_checks(base: list[Check], candidate: list[Check],
     def take(old: Check, new: Check) -> None:
         left.remove(old)
         right.remove(new)
+        used[id(new)] += 1
 
-    for attribute in ("key", "resolved_key"):
+    # A variable that is assigned repeatedly makes different checks look alike, so equal values go first.
+    followed = any(c.resolved is not None and c.surface is None and c.resolved is not base[0].resolved for c in base)
+    for attribute in ("resolved_key", "key") if followed else ("key", "resolved_key"):
         pool: dict[tuple, list[Check]] = {}
         for new in right:
             pool.setdefault(getattr(new, attribute), []).append(new)
@@ -301,8 +316,10 @@ def match_checks(base: list[Check], candidate: list[Check],
                 kept.append((old, new))
 
     for old in list(left):  # entries compared one by one, now inside one literal dictionary
-        if any(_folded(old, new) for new in candidate):
+        new = next((n for n in candidate if _folded(old, n)), None)
+        if new is not None:
             left.remove(old)
+            used[id(new)] += 1
 
     for old in list(left):  # same operator and subject, different expectation
         new = next((n for n in right if n.op == old.op and _same_subject(old, n)), None)
@@ -313,8 +330,10 @@ def match_checks(base: list[Check], candidate: list[Check],
                 changed.append(("AG008", f"{label(old.op)} expectation changed", old, new))
 
     for old in list(left):  # an existing or new check that is at least as strong
-        if any(_implied(old, new) for new in candidate):
+        new = next((n for n in candidate if _implied(old, n)), None)
+        if new is not None:
             left.remove(old)
+            used[id(new)] += 1
 
     for old in list(left):  # same comparison with a different literal input
         new = next((n for n in right if n.op == old.op and old.subject is not None and n.subject is not None
@@ -356,6 +375,7 @@ def match_checks(base: list[Check], candidate: list[Check],
         new = next((n for n in right if old.op == n.op == "eq" and _contains(old, n) and n.s != old.s), None)
         if new is not None:
             left.remove(old)
+            used[id(new)] += 1
             changed.append(("AG008", "equality folded into a comparison of the whole", old, new))
     for old in list(left):  # one check out, one of the same strictness about the same thing in
         new = next((n for n in right if _rewritten(old, n)), None)
@@ -366,12 +386,13 @@ def match_checks(base: list[Check], candidate: list[Check],
                 changed.append(("AG002", f"{label(old.op)} replaced by {label(new.op)}", old, new))
             else:
                 changed.append(("AG008", f"{label(old.op)} rewritten", old, new))
-    room = {id(n): cases - 1 for n in candidate}
+    room = {id(n): (cases if isinstance(cases, int) else cases[id(n)]) - 1 for n in candidate}
     for old in list(left):  # repeated checks, now one check for several parameter cases
         new = next((n for n in candidate if room[id(n)] > 0 and _rewritten(old, n)), None)
         if new is not None:
             room[id(new)] -= 1
             left.remove(old)
+            used[id(new)] += 1
             changed.append(("AG008", f"{label(old.op)} folded into parameter cases", old, new))
     changed += [("AG001", f"{label(old.op)} removed", old, None) for old in left]
     return kept, changed
@@ -391,11 +412,44 @@ def _expected_value_changed(old: Check, new: Check) -> bool:
     return False
 
 
-def compare_checks(base: Unit, candidate: Unit, old: Facts, new: Facts, index: Index,
-                   cases: int = 1) -> tuple[list[Finding], list[tuple[Check, Check]]]:
-    """Return findings and the retained pairs."""
+@dataclass
+class Trial:
+    """Compare a missing test with a possible counterpart that may also have to stand for others."""
+
+    room: list[int]  # how many missing checks each check of the counterpart can still stand for
+    total: int = 0
+    lost: int = 0  # missing checks without a replacement of the same strictness
+
+    def open(self, facts: Facts) -> Facts:
+        self.left = {id(c): room for c, room in zip(facts.checks, self.room, strict=True)}
+        self.checks = facts.checks
+        return replace(facts, checks=[c for c, room in zip(facts.checks, self.room) if room > 0])
+
+    def close(self, used: Counter, changed: list, total: int, runs: int) -> None:
+        taken: dict[tuple, int] = {}  # copies of one check do not stand for the checks of several tests
+        for check in self.checks:
+            taken[check.resolved_key] = max(taken.get(check.resolved_key, 0), used[id(check)])
+        self.room = [max(0, self.left[id(check)] - taken[check.resolved_key] * runs) for check in self.checks]
+        self.total, self.lost = total, sum(code in ("AG001", "AG002") for code, *_ in changed)
+
+
+def room_for_others(old_index: Index, new_index: Index, base: Unit | None, candidate: Unit) -> list[int]:
+    """How many checks of missing tests each check of a new or changed test can stand for."""
+    checks = facts_for(new_index, candidate).checks
+    after = _runs(applied(new_index, candidate))
+    used: Counter = Counter()
+    if base is not None:
+        marks = applied(old_index, base)
+        match_checks(facts_for(old_index, base).checks, checks, max(1, after // _runs(marks)), used)
+        used = Counter({key: number * _runs(marks) for key, number in used.items()})
+    return [max(0, after - used[id(check)]) for check in checks]
+
+
+def compare_checks(base: Unit, candidate: Unit, old: Facts, new: Facts, index: Index, cases: int | dict[int, int] = 1,
+                   used: Counter | None = None) -> tuple[list[Finding], list[tuple[Check, Check]], list]:
+    """Return findings, the retained pairs and everything that ``match_checks`` found changed."""
     findings: list[Finding] = []
-    kept, changed = match_checks(old.checks, new.checks, cases)
+    kept, changed = match_checks(old.checks, new.checks, cases, used)
     retained_helpers = old.helpers & new.helpers | {h for h in old.helpers if _helper_moved(index, h, new.helpers)}
     for code, kind, before, after in changed:
         if before.origin and before.origin in retained_helpers and (after is None or after.origin):
@@ -432,7 +486,7 @@ def compare_checks(base: Unit, candidate: Unit, old: Facts, new: Facts, index: I
                                          dump(iter_a, scope_a) + "|" + dump(iter_b, scope_b)))
     if not old.checks and old.statements and not new.statements and not base.fixture:
         findings.append(_finding("AG001", base, candidate, "exercised code removed", span(base.node), span(candidate.node), base.digest))
-    return findings, kept
+    return findings, kept, changed
 
 
 def _origins(check: Check) -> tuple[set[str], set[str]]:
@@ -554,7 +608,8 @@ def compare_parameters(base: Unit, candidate: Unit, before: list[Applied], after
     remaining = parameters(after)
     for old in parameters(before):
         new = next((p for p in remaining if p.key == old.key), None) or \
-            next((p for p in remaining if p.site.rpartition("::")[2] == old.site.rpartition("::")[2]), None)
+            next((p for p in remaining if p.site.rpartition("::")[2] == old.site.rpartition("::")[2] or
+                  (old.site, p.site) == (base.id, candidate.id)), None)
         kind, code = "", "AG007"
         if new is None:
             if old.cases is None or len(old.cases) > 1:
@@ -652,9 +707,11 @@ def _case_names(marks: list[Applied]) -> list[list[str]]:
 
 
 def _gained_cases(before: list[Applied], after: list[Applied]) -> int:
-    def runs(marks: list[Applied]) -> int:
-        return prod(len(p.cases) - p.skipped if p.cases is not None else 1 for p in parameters(marks))
-    return max(1, runs(after) // max(1, runs(before)))
+    return max(1, _runs(after) // _runs(before))
+
+
+def _runs(marks: list[Applied]) -> int:
+    return max(1, prod(len(set(p.cases)) - p.skipped if p.cases is not None else 1 for p in parameters(marks)))
 
 
 def _renamed_parameters(old_index: Index, new_index: Index, base: Unit, candidate: Unit,
@@ -753,7 +810,7 @@ def compare_deselection(base: Unit, candidate: Unit, before: list[Applied], afte
 
 
 def compare_units(old_index: Index, new_index: Index, base: Unit, candidate: Unit, is_test: bool,
-                  selection: frozenset[str] = frozenset()) -> list[Finding]:
+                  selection: frozenset[str] = frozenset(), trial: Trial | None = None) -> list[Finding]:
     before, after = applied(old_index, base), applied(new_index, candidate)
     findings = compare_marks(base, candidate, before, after, is_test)
     findings += compare_parameters(base, candidate, before, after)
@@ -775,7 +832,14 @@ def compare_units(old_index: Index, new_index: Index, base: Unit, candidate: Uni
     if is_test and candidate.generator:
         new = replace(new, checks=[])  # pytest never runs the body of a generator test
         old = replace(old, checks=[]) if base.generator else old
-    changes, kept = compare_checks(base, candidate, old, new, new_index, _gained_cases(before, after))
+    used: Counter = Counter()
+    cases: int | dict[int, int] = _gained_cases(before, after)
+    if trial is not None:
+        new = trial.open(new)
+        cases = trial.left
+    changes, kept, changed = compare_checks(base, candidate, old, new, new_index, cases, used)
+    if trial is not None:
+        trial.close(used, changed, len(old.checks), _runs(before))
     findings += changes
     findings += compare_inline_skips(base, candidate, old, new)
     findings += compare_mocks(base, candidate, old, new)

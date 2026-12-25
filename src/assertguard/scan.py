@@ -40,10 +40,11 @@ def scan(snap: Snapshot, result: Result, waivers: list[dict]) -> None:
     added = [new_tests[key] for key in matches.added]
     offers = _offers([*parts, *extras], added)
     missing = [old_tests[key] for key in matches.removed if not _absorbed(old_tests[key], offers, renamed)]
-    moved = dict(similar(missing, added, renamed))
-    if moved:
-        extras += comparer.run(_tasks(list(moved.items()), [], similar=True))
-        offers = _offers([*parts, *extras], added)
+    grown = [stub for part in parts for stub in part.grown]
+    absent = {stub.id for stub in missing}
+    found_again = frozenset(key for i in matches.removed if i not in absent for key in old_tests[i].evidence.keys)
+    adopted, moved = comparer.adopt(similar(missing, [*added, *grown], renamed), {stub.id: stub.previous for stub in grown}, found_again)
+    extras.append(adopted)
     for extra in extras:
         findings += extra.findings
     findings = [f for f in findings if f.lost is None or not _still_checked(f, offers, renamed)]
@@ -58,13 +59,13 @@ def scan(snap: Snapshot, result: Result, waivers: list[dict]) -> None:
     _scope(snap, result, sum(part.compared for part in parts) + len(matches.pairs), len(matches.added), counts)
 
 
-def _tasks(tests: list[tuple[str, str]], helpers: list[tuple[str, str]], similar: bool = False) -> list[PairTask]:
+def _tasks(tests: list[tuple[str, str]], helpers: list[tuple[str, str]]) -> list[PairTask]:
     tasks: dict[tuple[str, str], tuple[list, list]] = {}
     for position, pairs in ((0, tests), (1, helpers)):
         for old, new in pairs:
             files = old.partition("::")[0], new.partition("::")[0]
             tasks.setdefault(files, ([], []))[position].append((old, new))
-    return [PairTask(*files, tuple(tests), tuple(helpers), similar) for files, (tests, helpers) in tasks.items()]
+    return [PairTask(*files, tuple(tests), tuple(helpers)) for files, (tests, helpers) in tasks.items()]
 
 
 def _offers(parts: list[ChangeResult], added: list[Stub]) -> dict[str, list[Evidence]]:

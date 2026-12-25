@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
-from collections import defaultdict
+from collections import Counter, defaultdict
 from dataclasses import dataclass, field
+from math import fsum, log
 
 from .evidence import Evidence
 
@@ -18,9 +19,10 @@ class Stub:
     structure: str
     digest: str
     span: tuple[int, int]
+    previous: str = ""  # the ID in the baseline of a test that is only changed
     checks: bool = False  # known only for files that exist in both snapshots
     evidence: Evidence | None = None
-    lines: frozenset[int] = frozenset()  # checksums of the source lines, to recognize edited moves
+    words: frozenset[bytes] = frozenset()  # of the source, to recognize tests that were renamed, moved or merged and edited
 
 
 @dataclass
@@ -31,36 +33,51 @@ class Matches:
     added: list[str] = field(default_factory=list)
 
 
-def similar(removed: list[Stub], added: list[Stub], renamed: dict[str, str]) -> list[tuple[str, str]]:
-    """Pair missing tests with new ones that contain most of their lines.
+_COMMON = frozenset(b"""and as assert async await class def elif else equal except false finally for from if import in int is lambda mark none not or
+    parametrize pass pytest raises return self str test true try while with yield""".split())
+_RARE = 12  # the rarest words of a test decide which counterparts are looked at
+_CROWD = 50  # a word in more tests than this does not tell them apart, and looking at all of them takes too long
+_CHOICES = 3
 
-    A pair is compared like any other, so whatever the new test does not check is still reported.
+
+def similar(removed: list[Stub], candidates: list[Stub], renamed: dict[str, str]) -> list[tuple[str, str]]:
+    """Rank possible counterparts of missing tests, best first. A rare word that both contain counts more than a common one.
+
+    This only proposes pairs. The comparison of the checks decides whether one is accepted.
     """
-    by_line: dict[int, list[Stub]] = defaultdict(list)
-    for stub in added:
-        for line in stub.lines:
-            by_line[line].append(stub)
+    count = Counter(word for stub in (*removed, *candidates) for word in stub.words)
+    total = len(removed) + len(candidates)
+    weight = {word: 0.0 if word in _COMMON else log(1 + total / number) for word, number in count.items()}
+    holders: dict[tuple[str, bytes], list[Stub]] = defaultdict(list)
+    for stub in candidates:
+        for word in stub.words:
+            if weight[word]:
+                holders[stub.path, word].append(stub)
+                holders["", word].append(stub)
     scored = []
     for old in removed:
-        shared: dict[str, int] = defaultdict(int)
-        targets: dict[str, Stub] = {}
-        for line in old.lines:
-            for new in by_line.get(line, ())[:200]:
-                shared[new.id] += 1
-                targets[new.id] = new
-        for key, count in shared.items():
-            new = targets[key]
-            same_name, same_file = new.name == old.name, new.path == renamed.get(old.path, old.path)
-            share = count / len(old.lines)
-            if share >= 0.5 and (same_name or same_file and share >= 0.6 and count >= 2):
-                scored.append((-share, not same_name, not same_file, old.id, key))
-    pairs: dict[str, str] = {}
-    used: set[str] = set()
-    for *_, old, new in sorted(scored):
-        if old not in pairs and new not in used:
-            pairs[old] = new
-            used.add(new)
-    return list(pairs.items())
+        path = renamed.get(old.path, old.path)
+        whole = fsum(weight[w] for w in old.words) or 1.0
+        pool: dict[str, Stub] = {}
+        for place in (path, ""):
+            known = [w for w in old.words if len(holders.get((place, w), ())) in range(1, _CROWD + 1)]
+            for word in sorted(known, key=lambda w: (-weight[w], w))[:_RARE]:
+                pool.update((stub.id, stub) for stub in holders[place, word])
+        options = []
+        for new in pool.values():
+            name = _name_share(old.name, new.name)
+            if new.path != path and name < 0.5:
+                continue
+            share = fsum(weight[w] for w in old.words & new.words) / whole
+            if share >= (0.5 if name == 1 else 0.6):
+                options.append((-round(share + 0.3 * name + 0.1 * (new.path == path), 6), old.id, new.id))
+        scored += sorted(options)[:_CHOICES]
+    return [(old, new) for _, old, new in sorted(scored)]
+
+
+def _name_share(a: str, b: str) -> float:
+    words, others = ({w for w in name.lower().split("_") if w not in ("", "test")} for name in (a, b))
+    return len(words & others) / max(1, len(words | others)) if a != b else 1.0
 
 
 def match(base: dict[str, Stub], candidate: dict[str, Stub], renamed: dict[str, str]) -> Matches:

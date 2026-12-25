@@ -8,18 +8,18 @@ from __future__ import annotations
 
 import os
 import pickle
+import re
 import sys
 from dataclasses import dataclass, field, replace
 from pathlib import Path
-from zlib import crc32
 
 from .assertions import facts_for
-from .evidence import Evidence, evidence
+from .evidence import Evidence, already_used, evidence
 from .matching import Stub
 from .model import Finding, Stop
 from .process import run_all
 from .pyindex import Index, Module, Patterns, Unit, span
-from .rules import added_fixture, compare_modules, compare_units, removed_helper
+from .rules import Trial, added_fixture, compare_modules, compare_units, removed_helper, room_for_others
 from .settings import compare_ignores
 from .snapshot import Change, File, Side, Snapshot, under
 
@@ -27,6 +27,9 @@ PARALLEL_BYTES = 1024 * 1024
 MAX_WORKERS = 4
 WORKER_TIMEOUT = 240
 _MAX_RESULT = 512 * 1024 * 1024
+# Findings that show a possible counterpart to be weaker than the missing test.
+_DOUBTS = frozenset({"AG006", "ASSERTION_GUARDED"})
+_WORD = re.compile(rb"[A-Za-z]+|\d+")
 
 
 @dataclass(frozen=True)
@@ -47,6 +50,7 @@ class ChangeResult:
     compared: int = 0
     old_tests: list[Stub] = field(default_factory=list)
     new_tests: list[Stub] = field(default_factory=list)
+    grown: list[Stub] = field(default_factory=list)  # changed tests of a file that also lost tests
     old_helpers: list[HelperStub] = field(default_factory=list)
     new_helpers: list[HelperStub] = field(default_factory=list)
     old_fixtures: set[str] = field(default_factory=set)
@@ -61,7 +65,6 @@ class PairTask:
     new_path: str
     tests: tuple[tuple[str, str], ...]
     helpers: tuple[tuple[str, str], ...]
-    similar: bool = False  # the tests were matched because most of their lines are equal
 
 
 class Comparer:
@@ -112,6 +115,8 @@ class Comparer:
             result.old_tests = [self._describe(self.old, stub, old_tests[stub.id]) for stub in result.old_tests]
             result.new_tests = [self._describe(self.new, stub, new_tests[stub.id]) for stub in result.new_tests]
             self._offer(result, pairs)
+        if result.old_tests:
+            result.grown = [replace(_stub(new.id, new), previous=old.id) for old, new in pairs if old.source != new.source]
         for key, unit in old_helpers.items():
             if unit.fixture is not None:
                 result.old_fixtures.add(unit.name)
@@ -145,14 +150,43 @@ class Comparer:
             old, new = self.units(self.old, before)[position], self.units(self.new, after)[position]
             pairs = [(old[a], new[b]) for a, b in ids]
             for a, b in pairs:
-                found = self._pair(a, b, same, position == 0)
-                if task.similar and not found:  # a test never disappears without a word
-                    found = [Finding("TEST_REWRITTEN", file=a.module.path, test=a.id, kind="test replaced by a similar one", baseline=span(a.node),
-                                     candidate=span(b.node), candidate_file=b.module.path, material=f"{a.digest}|{b.digest}")]
-                result.findings += found
+                result.findings += self._pair(a, b, same, position == 0)
             if position == 0:
                 self._offer(result, pairs)
         return result
+
+    def adopt(self, proposals: list[tuple[str, str]], previous: dict[str, str], found_again: frozenset[str]) -> tuple[ChangeResult, set[str]]:
+        """Accept proposed counterparts of missing tests, best first, and return the tests that got one.
+
+        A new check stands for one missing check, or for one with every parameter case it gained. So
+        several tests can be merged into one, but one new test cannot excuse any number of removed ones.
+        ``found_again`` identifies the checks of missing tests that need no counterpart any more.
+        """
+        result, done, rooms, pairs = ChangeResult(), set(), {}, []
+        for a, b in proposals:
+            if a in done:
+                continue
+            old, new = self._test(self.old, a), self._test(self.new, b)
+            if b not in rooms:
+                room = room_for_others(self.old, self.new, self._test(self.old, previous[b]) if b in previous else None, new)
+                rooms[b] = [max(0, n - gone) for n, gone in zip(room, already_used(self.new, new, found_again))]
+            trial = Trial(rooms[b])
+            found = compare_units(self.old, self.new, old, new, True, self.selection, trial)
+            if 4 * trial.lost > trial.total or any(f.code in _DOUBTS or f.kind == "parameter set removed" for f in found):
+                continue
+            if not trial.total and (b in previous or any(new is n for _, n in pairs)):
+                continue  # without a check to compare, a new test stands for one other test at most
+            done.add(a)
+            rooms[b] = trial.room
+            pairs.append((old, new))
+            result.findings += found or [  # a test never disappears without a word
+                Finding("TEST_REWRITTEN", file=old.module.path, test=a, kind="test replaced by a similar one", baseline=span(old.node),
+                        candidate=span(new.node), candidate_file=new.module.path, material=f"{old.digest}|{new.digest}")]
+        self._offer(result, pairs)
+        return result, done
+
+    def _test(self, index: Index, key: str) -> Unit:
+        return self.units(index, index.get(key.partition("::")[0]))[0][key]
 
     def _describe(self, index: Index, stub: Stub, unit: Unit) -> Stub:
         return replace(stub, checks=bool(facts_for(index, unit).checks), evidence=evidence(index, unit))
@@ -252,8 +286,8 @@ def work() -> None:
 
 def _stub(key: str, unit: Unit) -> Stub:
     where = span(unit.owner.node) if unit.inherited and unit.owner is not None else span(unit.node)
-    lines = frozenset(crc32(text) for line in unit.source.splitlines() if len(text := line.strip()) > 3 and not text.startswith((b"def ", b"#")))
-    return Stub(key, key.partition("::")[0], unit.name, unit.structure, unit.digest, where, lines=lines)
+    words = frozenset(word.lower() for word in _WORD.findall(unit.source) if len(word) > 1)
+    return Stub(key, key.partition("::")[0], unit.name, unit.structure, unit.digest, where, words=words)
 
 
 def _dynamic(before: Module | None, after: Module | None) -> list[Finding]:

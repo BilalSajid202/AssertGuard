@@ -51,9 +51,14 @@ The profile's `block` list decides which rules block. Without a `block` list the
   One new assertion replaces one old one, or as many as the test gained parameter cases.
 - `assert text in str(error)` that moves into `match=` of the same `pytest.raises` is not reported. An exact
   comparison that does so is AG002, because `match` only searches for a pattern.
-- A missing test is compared with the most similar new test when that contains at least half of its lines
-  under the same name, or 60% in the same file. Every check it lacks is reported. When nothing else is
-  reported, TEST_REWRITTEN is, so a test never disappears silently this way.
+- A missing test can have a counterpart: a new test, or a changed one that gained checks or parameter cases,
+  with most of the same rare words. It must be in the same file or have a similar name, and must replace at
+  least three quarters of the checks by checks that are as strict and always run. Otherwise AG004 stays.
+  Every check that the counterpart lacks is reported. When nothing else is, TEST_REWRITTEN is, so a test never
+  disappears silently this way.
+- Several tests can have the same counterpart, for example after a merge into parameter cases. Each new check
+  stands for one old check per parameter case it gained. Five tests merged into three cases leave two AG004.
+- A check in which only names changed counts as replaced (AG008) when both versions still share a name.
 - When the condition of a skip changes, the scan works out on which platforms, Python versions and
   implementations it applies. It blocks if the test is now skipped in more of them, reports nothing if in the
   same or fewer, and asks for a review (SKIP_CHANGED) if the condition depends on anything else.

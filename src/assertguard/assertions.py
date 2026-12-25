@@ -13,7 +13,7 @@ from collections import Counter
 from dataclasses import dataclass, field, replace
 from functools import cached_property
 
-from .pyindex import FUNCTIONS, Class, Index, Module, Scope, Unit, children, constant, digest, dump, local_nodes
+from .pyindex import FUNCTIONS, Class, Index, Module, Scope, Unit, bindings, children, constant, digest, dump, local_nodes
 
 BROAD = frozenset({"AssertionError", "Exception", "BaseException", "Failed"})
 PRESENCE = frozenset({"truth", "exists", "falsy"})
@@ -322,8 +322,35 @@ class Extractor:
         self.parameters: frozenset[str] = frozenset()
         self.walrus = True  # the source may contain assignment expressions
         self.imported: set[str] = set()  # names imported inside the function
+        self.first = resolved
+        self.repeated: frozenset[str] = frozenset()  # variables that are assigned more than once
+        self.current: dict[str, tuple] = {}  # and the value that some of them have at this point
 
     # Statements ---------------------------------------------------------------------------
+
+    def _follow(self, node: ast.stmt, keep: bool = True) -> None:
+        """Update the values of repeated variables after a statement. Without ``keep`` its effect is uncertain."""
+        if not self.repeated:
+            return
+        values, names = bindings([node], b"for")
+        names = self.repeated.intersection(names)
+        if names:
+            known = {name: value for name, value in self.current.items() if name not in names}
+            if keep:
+                known.update({name: (values[name], self.resolved) for name in names if name in values})
+            self._know(known)
+
+    def _know(self, values: dict[str, tuple]) -> None:
+        self.current = values
+        self.resolved = Scope({**self.first.values, **values}, self.first.order, self.first.parent) if values else self.first
+
+    def branch(self, body: list[ast.stmt], ctx: _Context) -> bool:
+        """Walk a block that may not run or may run repeatedly. What it assigns is unknown afterwards."""
+        before = self.current
+        ended = self.block(body, ctx)
+        if self.current is not before:
+            self._know(before)
+        return ended
 
     def block(self, body: list[ast.stmt], ctx: _Context) -> bool:
         """Walk statements in order. Return True when the end cannot be reached."""
@@ -333,8 +360,13 @@ class Extractor:
         for node in body:
             if not isinstance(node, (ast.Pass, *FUNCTIONS)) and not (isinstance(node, ast.Expr) and isinstance(node.value, ast.Constant)):
                 self.facts.statements += 1
+            uncertain = type(node) in _BLOCKS and not isinstance(node, (ast.With, ast.AsyncWith))
+            if uncertain:
+                self._follow(node, keep=False)
             if self.statement(node, ctx):
                 return True
+            if not uncertain and not isinstance(node, (ast.With, ast.AsyncWith)):
+                self._follow(node)
             left = self._may_leave(node)
             if left:
                 ctx = replace(ctx, guards=(*ctx.guards, left))
@@ -387,14 +419,14 @@ class Extractor:
         if isinstance(node, (ast.For, ast.AsyncFor)):
             self.scan(node.iter, ctx)
             if constant(self._value(node.iter)) != (True, ()):
-                self.block(node.body, replace(ctx, loops=(*ctx.loops, (node.iter, self.resolved))))
-            return self.block(node.orelse, ctx)
+                self.branch(node.body, replace(ctx, loops=(*ctx.loops, (node.iter, self.resolved))))
+            return self.branch(node.orelse, ctx)
         if isinstance(node, ast.While):
             known, value = constant(node.test)
             self.scan(node.test, ctx)
             if not known or value:
-                self.block(node.body, ctx if known else replace(ctx, guards=(*ctx.guards, self._guard(node.test))))
-            return self.block(node.orelse, ctx)
+                self.branch(node.body, ctx if known else replace(ctx, guards=(*ctx.guards, self._guard(node.test))))
+            return self.branch(node.orelse, ctx)
         if isinstance(node, (ast.With, ast.AsyncWith)):
             return self._with(node, ctx)
         if isinstance(node, (ast.Try, ast.TryStar)):
@@ -402,7 +434,7 @@ class Extractor:
         if isinstance(node, ast.Match):
             self.scan(node.subject, ctx)
             for case in node.cases:
-                self.block(case.body, replace(ctx, guards=(*ctx.guards, self._guard(node.subject) + dump(case.pattern))))
+                self.branch(case.body, replace(ctx, guards=(*ctx.guards, self._guard(node.subject) + dump(case.pattern))))
             return False
         if isinstance(node, (*FUNCTIONS, ast.ClassDef)):
             return False
@@ -457,13 +489,13 @@ class Extractor:
             known, value = True, False
         self.scan(node.test, ctx)
         if known:
-            return self.block(node.body if value else node.orelse, ctx)
+            return self.branch(node.body if value else node.orelse, ctx)
         if not node.orelse and len(node.body) == 1 and self._fails(node.body[0]):
             self.add(canonical(node.test, False), node, ctx)  # the same as asserting the opposite
             return False
         text = self._guard(node.test)
-        first = self.block(node.body, replace(ctx, guards=(*ctx.guards, text)))
-        second = self.block(node.orelse, replace(ctx, guards=(*ctx.guards, "!" + text)))
+        first = self.branch(node.body, replace(ctx, guards=(*ctx.guards, text)))
+        second = self.branch(node.orelse, replace(ctx, guards=(*ctx.guards, "!" + text)))
         return first and second and bool(node.orelse)
 
     def _fails(self, node: ast.stmt) -> bool:
@@ -495,7 +527,11 @@ class Extractor:
                 if isinstance(call, ast.Call) and self._swallows(call.func):
                     absorbs = True
                     inner = self._absorb(node.body, frozenset({"BaseException"}), call, inner, "context manager that handles exceptions")
+        self._follow(type(node)(node.items, []))
         ended = self.block(node.body, inner)
+        if absorbs:
+            for item in node.body:  # any of them may have raised
+                self._follow(item, keep=False)
         return ended and not absorbs
 
     def _swallows(self, function) -> bool:
@@ -553,8 +589,8 @@ class Extractor:
             # Without the exception the else branch fails, so this is ``with pytest.raises(...)`` in long form.
             handler = node.handlers[0]
             self.add([("raises", ast.Module(node.body, []), handler.type)], node, ctx)
-            self.block(node.body, ctx)
-            return self.block(handler.body, ctx)
+            self.branch(node.body, ctx)
+            return self.branch(handler.body, ctx)
         inner = ctx
         for handler in node.handlers:
             types = handler.type.elts if isinstance(handler.type, ast.Tuple) else [handler.type]
@@ -564,11 +600,11 @@ class Extractor:
         if any(isinstance(n, (ast.Return, ast.Break, ast.Continue)) for s in node.finalbody for n in ast.walk(s)):
             inner = self._absorb([*node.body, *node.orelse], frozenset({"BaseException"}), node.finalbody[0], inner,
                                  "exit from a finally block")
-        ended = self.block(node.body, inner)
+        ended = self.branch(node.body, inner)
         if not ended:
-            ended = self.block(node.orelse, ctx)
-        handled = [self.block(h.body, replace(ctx, guards=(*ctx.guards, "except " + dump(h.type)))) for h in node.handlers]
-        final = self.block(node.finalbody, ctx)
+            ended = self.branch(node.orelse, ctx)
+        handled = [self.branch(h.body, replace(ctx, guards=(*ctx.guards, "except " + dump(h.type)))) for h in node.handlers]
+        final = self.branch(node.finalbody, ctx)
         return final or ended and all(handled)
 
     def _silent(self, body: list[ast.stmt]) -> bool:
@@ -610,7 +646,7 @@ class Extractor:
         if kind is ast.Name:
             nested = self.nested.pop(node.id, None)
             if nested is not None:
-                self.block(nested.body, ctx)
+                self.branch(nested.body, ctx)
             elif isinstance(node.ctx, ast.Load):
                 self.facts.dependencies.add(node.id)
             return
@@ -739,6 +775,7 @@ class Extractor:
         inner.values = {**{n: (v, inner) for n, (v, _) in target.scope.values.items()}, **resolved}
         child = Extractor(self.index, target.module, target.cls, Scope(surface, bound), inner, Facts(), target.id,
                           (*self.stack, target.node), self._span(call))
+        child.repeated = bound - inner.values.keys() - target.parameters
         child.block(target.node.body, ctx)
         self.facts.skips += child.facts.skips
         self.facts.mocks += [m for m in child.facts.mocks if m.style == "patch"]
@@ -791,6 +828,7 @@ def facts_for(index: Index, unit: Unit, renamed: tuple[tuple[str, str], ...] = (
         offset = getattr(unit.node, "line_offset", 0)
         extractor = Extractor(index, unit.home, cls, surface, resolved, cached, stack=(unit.node,), offset=offset)
         extractor.parameters = frozenset(unit.parameters)
+        extractor.repeated = unit.scope.bound - unit.scope.values.keys() - extractor.parameters
         extractor.walrus = b":=" in unit.source
         extractor.block(unit.node.body, _Context())
         cached.checks = [c for c in cached.checks if c.op != "vacuous"]

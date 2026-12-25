@@ -52,6 +52,15 @@ def evidence(index: Index, unit: Unit) -> Evidence:
     return Evidence(frozenset(keys), complete, frozenset(setup))
 
 
+def already_used(index: Index, unit: Unit, keys: frozenset[str]) -> list[int]:
+    """For each check of a test, how many of its cases are among checks that were found again elsewhere."""
+    checks = facts_for(index, unit).checks
+    if not keys or evidence(index, unit).keys.isdisjoint(keys):
+        return [0] * len(checks)
+    scopes = [unit.scope.with_values(case) for case in _cases(applied(index, unit))[0]]
+    return [sum(check_id(Check(c.op, c.subject, c.expected, c.span, None, scope)) in keys for scope in scopes) for c in checks]
+
+
 def check_id(check: Check) -> str:
     return digest(str(check.resolved_key))
 
