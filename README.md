@@ -36,7 +36,7 @@ Use it as advice for a reviewer, not as a required check. See the
 
 ## Start
 
-1. Install the wheel into a virtual environment. See [Operations](https://github.com/BilalSajid202/AssertGuard/blob/main/docs/OPERATIONS.md) for the offline bundle.
+1. Run `python -m pip install assertguard` in a virtual environment. For machines without internet, see [Operations](https://github.com/BilalSajid202/AssertGuard/blob/main/docs/OPERATIONS.md) for the offline bundle.
 2. Copy [examples/profiles/review.json](https://github.com/BilalSajid202/AssertGuard/blob/main/examples/profiles/review.json) to your profile directory:
    `%APPDATA%\assertguard\profiles\` on Windows, `~/.config/assertguard/profiles/` on Linux,
    `~/Library/Application Support/assertguard/profiles/` on macOS.

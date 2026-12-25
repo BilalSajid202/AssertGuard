@@ -10,6 +10,15 @@ Stage these on the machine beforehand. AssertGuard never downloads anything.
 | Local Git with the full history of the base and the head | `scan`, `replay` |
 | Local Docker engine and a linux/amd64 image with Python, pytest and the project's dependencies | `replay` only |
 
+## Install from PyPI
+
+```text
+python -m venv assertguard-0.9.0
+assertguard-0.9.0/bin/python -m pip install assertguard==0.9.0
+```
+
+This is the only step that uses the internet. AssertGuard itself never does.
+
 ## Install from the offline bundle
 
 Compare `release/SHA256SUMS` with a copy obtained through a trusted channel first.

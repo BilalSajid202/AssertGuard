@@ -46,7 +46,7 @@ from the Windows host.
 | --- | --- |
 | Pass or failure for every requirement row | Recorded above |
 | All Python minors on Linux | Done in Alpine (musl) containers and on Ubuntu (glibc). |
-| Oldest and newest Python on other platforms | Windows done (3.11, 3.12, 3.14). **Open** for macOS: 3.14 passed, 3.11 was not run. |
+| Oldest and newest Python on other platforms | Done: Windows with 3.11, 3.12 and 3.14, macOS with 3.11 and 3.14 |
 | Disconnected installation, use, missing dependencies, interruption | Done |
 | JSON examples and both skill layouts | Done |
 | Privacy markers and no external network activity | Done |
@@ -64,7 +64,7 @@ settings or Git itself. 43 of them passed the scanner when first tried. All are 
 2. **Independent review** of this record and of the labels. The implementer wrote both.
 3. **Speed.** The full benchmark failed on the test laptop (p95 of 5.60 s). It has to pass on the reference machine: four-core Linux with 16 GiB.
 4. **Live acceptance** of the two skills in Claude Code and Codex.
-5. **Platforms**: macOS with Python 3.11, and replay on a glibc Linux host. The GitHub run of 2026-12-25 on commit `f5fc339` passed on
-   Ubuntu with Python 3.11 to 3.14, Windows with 3.11 and 3.14, and macOS with 3.14. The container tests are skipped there.
+5. **Platforms**: replay on a glibc Linux host. The release run on GitHub (tag `v0.9.0`, commit `f5fc339`, 2026-12-25) passed on Ubuntu
+   with Python 3.11 to 3.14, and on Windows and macOS with 3.11 and 3.14. The container tests are skipped there.
 
-The license is settled: the owner chose MIT on 2026-12-26.
+The license is settled: the owner chose MIT on 2026-12-26. Version 0.9.0 is on PyPI, published from the tag `v0.9.0`.
