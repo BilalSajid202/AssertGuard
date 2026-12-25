@@ -34,7 +34,18 @@ The profile's `block` list decides which rules block. Without a `block` list the
   parameter cases and a test newly defined under a condition.
 - AG004 covers every way a test stops being collected, including renaming, shadowing, `__test__`,
   a constructor on the class and a lost base class.
-- AG008 also reports a changed literal input, expected exception, tolerance or parameter case.
+- AG008 also reports a changed literal input, expected exception, tolerance or parameter case, a checked
+  value that is now computed from another input, and the same expectation on another part of the result.
+- AG001 also covers a test turned into a generator, a redefined assertion method such as `assertEqual`, and
+  a fixture with checks that is no longer requested.
+- AG003 also covers a newly requested fixture or helper that skips, a skip in `setup_module` or `setUpClass`,
+  and code that ends the whole run at import.
+- AG005 also covers patches at import, on a class or in `sys.modules`, an assignment to an imported object,
+  a tested name that the suite now defines itself, and a checked value that the test prepares itself.
+- AG006 also covers a context manager of the suite that suppresses exceptions.
+- AG010 also covers options that stop pytest from running tests, such as `--collect-only`.
+- A test may be split, merged into parameters, renamed, or moved into or out of a class. It is not reported
+  when the same file still makes the same checks with the same resolved inputs and setup, unconditionally.
 
 ## Advisory findings
 
