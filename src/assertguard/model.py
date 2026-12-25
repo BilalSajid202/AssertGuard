@@ -34,6 +34,8 @@ class Finding:
     material: str = ""  # normalized source; hashed into the fingerprint, never printed
     disposition: str = ""
     fingerprint: str = ""
+    # Identity of the baseline check and the setup it needs, to recognize a move. Internal.
+    lost: tuple[str, frozenset[str] | None] | None = field(default=None, compare=False)
 
     def __post_init__(self) -> None:
         if not self.disposition:

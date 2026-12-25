@@ -13,7 +13,7 @@ from collections import Counter
 from dataclasses import dataclass, field, replace
 from functools import cached_property
 
-from .pyindex import FUNCTIONS, Index, Module, Scope, Unit, constant, digest, dump
+from .pyindex import FUNCTIONS, Class, Index, Module, Scope, Unit, children, constant, digest, dump, local_nodes
 
 BROAD = frozenset({"AssertionError", "Exception", "BaseException", "Failed"})
 PRESENCE = frozenset({"truth", "exists", "falsy"})
@@ -33,6 +33,8 @@ _UNITTEST = {
     "assertRegex": "regex", "assertNotRegex": "notregex",
 }
 _UNARY = {"assertTrue": True, "assert_": True, "assertFalse": False}
+ASSERTION_METHODS = frozenset({*_UNITTEST, *_UNARY, "assertRaises", "assertRaisesRegex", "assertWarns", "assertLogs", "assertIsNone",
+                               "assertIsNotNone", "assertRaisesRegexp", "fail", "run", "__call__"})
 _LITERAL_CALLS = frozenset({"approx", "Decimal", "Fraction", "date", "datetime", "time", "timedelta", "UUID", "set",
                             "frozenset", "tuple", "list", "dict", "bytes", "str", "int", "float", "bool", "Path"})
 _LABELS = {"eq": "equality", "ne": "inequality", "is": "identity", "isnot": "non-identity", "in": "membership",
@@ -43,7 +45,12 @@ _LABELS = {"eq": "equality", "ne": "inequality", "is": "identity", "isnot": "non
            "raises-match": "exception message", "warns": "expected warning", "logs": "expected log",
            "fail": "explicit failure", "vacuous": "constant"}
 _MOCK_TYPES = frozenset({"Mock", "MagicMock", "AsyncMock", "NonCallableMock", "PropertyMock", "create_autospec", "stub"})
+_COMPREHENSIONS = frozenset({ast.ListComp, ast.SetComp, ast.GeneratorExp, ast.DictComp})
+_BLOCKS = frozenset({ast.If, ast.For, ast.AsyncFor, ast.While, ast.With, ast.AsyncWith, ast.Try, ast.TryStar, ast.Match})
 _MARKS = frozenset({"skip", "skipif", "skipIf", "skipUnless", "xfail", "expectedFailure"})
+
+
+_AS_SCRIPT = frozenset(dump(ast.parse(text, mode="eval").body) for text in ("__name__ == '__main__'", "'__main__' == __name__"))
 
 
 def label(op: str) -> str:
@@ -98,6 +105,10 @@ def canonical(node, positive: bool = True) -> list[tuple[str, ast.AST | None, as
     if isinstance(node, ast.Compare):
         if len(node.ops) == 1:
             op = _COMPARE[type(node.ops[0])]
+            left, right = node.left, node.comparators[0]
+            if op == "eq" and positive and type(left) is type(right) and isinstance(left, (ast.Tuple, ast.List)) and \
+                    len(left.elts) == len(right.elts) > 0 and not any(isinstance(e, ast.Starred) for e in (*left.elts, *right.elts)):
+                return [_comparison("eq", a, b) for a, b in zip(left.elts, right.elts)]
             return [_comparison(op if positive else _NEGATED[op], node.left, node.comparators[0])]
         if positive:
             sides = [node.left, *node.comparators]
@@ -136,6 +147,13 @@ def _comparison(op: str, left, right) -> tuple[str, ast.AST | None, ast.AST | No
     return op, left, right
 
 
+def _ordered(op: str, left: str, right: str) -> tuple[str, tuple[str, str]]:
+    """One form for comparisons that mean the same with their sides exchanged."""
+    if op in ("eq", "ne", "is", "isnot"):
+        return op, (min(left, right), max(left, right))
+    return (_MIRROR[op], (right, left)) if op in ("gt", "ge") else (op, (left, right))
+
+
 @dataclass(eq=False)
 class Check:
     op: str
@@ -148,6 +166,7 @@ class Check:
     loops: tuple[tuple[ast.AST, Scope], ...] = ()
     swallowed: tuple[int, int] | None = None
     origin: str = ""
+    parameters: frozenset[str] = frozenset()
 
     @cached_property
     def s(self) -> str:
@@ -167,13 +186,26 @@ class Check:
 
     @cached_property
     def key(self) -> tuple:
-        pair = tuple(sorted((self.s, self.e))) if self.op in ("eq", "ne", "is", "isnot") else (self.s, self.e)
-        return (self.op, pair, self.guards if self.op == "fail" else ())
+        op, pair = _ordered(self.op, self.s, self.e)
+        return (op, pair, self.guards if self.op == "fail" else ())
 
     @cached_property
     def resolved_key(self) -> tuple:
-        pair = tuple(sorted((self.rs, self.re))) if self.op in ("eq", "ne", "is", "isnot") else (self.rs, self.re)
-        return (self.op, pair, self.guards if self.op == "fail" else ())
+        op, pair = _ordered(self.op, self.rs, self.re)
+        return (op, pair, self.guards if self.op == "fail" else ())
+
+    @cached_property
+    def loose(self) -> str:
+        """The check with every local variable of unknown value under one name."""
+        scope = self.resolved
+        if scope is None or self.origin:
+            return ""
+        names = {n.id for side in (self.subject, self.expected) if side is not None for n in ast.walk(side) if isinstance(n, ast.Name)}
+        unknown = {n for n in names if n in scope.bound and n not in self.parameters and scope.lookup(n) is None}
+        if not unknown:
+            return ""
+        inner = Scope({n: (ast.Name("#local", ast.Load()), None) for n in unknown}, set(), scope)
+        return f"{self.op}|{dump(self.subject, inner)}|{dump(self.expected, inner)}"
 
     @cached_property
     def masked(self) -> str:
@@ -201,6 +233,18 @@ class Check:
         """Names called inside the subject, for comparing blocks that expect an exception."""
         nodes = ast.walk(self.subject) if self.subject is not None else ()
         return frozenset(filter(None, (_last(n.func) for n in nodes if isinstance(n, ast.Call))))
+
+
+class _Walrus(ast.NodeTransformer):
+    def visit_NamedExpr(self, node):
+        return ast.Name(node.target.id, ast.Load())
+
+
+def _without_walrus(node):
+    """``(x := f()).y`` checks the same value as ``x.y`` after an assignment."""
+    if isinstance(node, ast.expr) and any(isinstance(n, ast.NamedExpr) for n in ast.walk(node)):
+        return _Walrus().visit(copy.deepcopy(node))
+    return node
 
 
 class _Mask(ast.NodeTransformer):
@@ -266,12 +310,16 @@ class _Context:
 
 class Extractor:
     def __init__(self, index: Index, module: Module, cls, surface: Scope | None, resolved: Scope, facts: Facts,
-                 origin: str = "", stack: tuple = (), site: tuple[int, int] | None = None) -> None:
+                 origin: str = "", stack: tuple = (), site: tuple[int, int] | None = None, offset: int = 0) -> None:
         self.index, self.module, self.cls = index, module, cls
         self.surface, self.resolved = surface, resolved
         self.facts, self.origin, self.stack = facts, origin, stack
+        self.offset = offset  # shift for bodies shared with the other snapshot
         self.site = site  # call site reported for checks found inside a helper
         self.nested: dict[str, ast.AST] = {}
+        self.parameters: frozenset[str] = frozenset()
+        self.walrus = True  # the source may contain assignment expressions
+        self.imported: set[str] = set()  # names imported inside the function
 
     # Statements ---------------------------------------------------------------------------
 
@@ -285,12 +333,38 @@ class Extractor:
                 self.facts.statements += 1
             if self.statement(node, ctx):
                 return True
+            left = self._may_leave(node)
+            if left:
+                ctx = replace(ctx, guards=(*ctx.guards, left))
         return False
+
+    def _may_leave(self, node: ast.stmt) -> str:
+        """Describe a condition under which the rest of the block is silently not reached."""
+        if type(node) not in _BLOCKS:
+            return ""
+        loop = isinstance(node, (ast.For, ast.AsyncFor, ast.While))
+        body: list[ast.stmt] = [node]
+        if isinstance(node, ast.If):
+            known, value = constant(node.test)
+            body = (node.body if value else node.orelse) if known else [*node.body, *node.orelse]
+        kinds = ast.Return if loop else (ast.Return, ast.Break, ast.Continue)
+        stack = list(body)
+        while stack:
+            item = stack.pop()
+            if isinstance(item, kinds):
+                return "left early " + (self._guard(node.test) if isinstance(node, (ast.If, ast.While)) else digest(dump(node)))
+            if type(item) in _BLOCKS and (item is node or not isinstance(item, (ast.For, ast.AsyncFor, ast.While))):
+                stack.extend(child for child in ast.iter_child_nodes(item) if isinstance(child, (ast.stmt, ast.ExceptHandler, ast.match_case)))
+            elif isinstance(item, (ast.ExceptHandler, ast.match_case)):
+                stack.extend(item.body)
+            elif isinstance(item, (ast.For, ast.AsyncFor, ast.While)) and any(isinstance(n, ast.Return) for n in local_nodes([item])):
+                return "left early " + digest(dump(item))
+        return ""
 
     def statement(self, node: ast.stmt, ctx: _Context) -> bool:
         if isinstance(node, ast.Assert):
             self.scan(node.test, ctx)
-            self.add(canonical(node.test), node, ctx)
+            self._assertion(node.test, node, ctx)
             return constant(node.test) in ((True, False), (True, None), (True, 0))
         if isinstance(node, (ast.Return, ast.Break, ast.Continue)):
             if getattr(node, "value", None) is not None:
@@ -299,8 +373,8 @@ class Extractor:
         if isinstance(node, ast.Raise):
             target = node.exc.func if isinstance(node.exc, ast.Call) else node.exc
             name = _last(target)
-            if name == "SkipTest":
-                self.skip("skip", node, ctx, [])
+            if name == "SkipTest" or name == "SystemExit" and not self.stack:
+                self.skip("skip" if name == "SkipTest" else "exit", node, ctx, [])
             elif name == "AssertionError":
                 self.add([("fail", None, None)], node, ctx)
             elif node.exc is not None:
@@ -330,13 +404,43 @@ class Extractor:
             return False
         if isinstance(node, (*FUNCTIONS, ast.ClassDef)):
             return False
-        for child in ast.iter_child_nodes(node):
+        if isinstance(node, (ast.Import, ast.ImportFrom)):
+            self.imported.update(a.asname or a.name.partition(".")[0] for a in node.names)
+        for child in children(node):
             self.scan(child, ctx)
         if isinstance(node, ast.Expr):
             value = node.value.value if isinstance(node.value, ast.Await) else node.value
             if isinstance(value, ast.Call):
-                return self._ends(value)
+                ends = self._ends(value)
+                if ends and not self.stack and self.module.dotted(value.func) in ("sys.exit", "os._exit"):
+                    self.skip("exit", node, ctx, [])  # at import this ends the whole run
+                return ends
+        elif isinstance(node, (ast.Assign, ast.AnnAssign, ast.AugAssign)):
+            for target in node.targets if isinstance(node, ast.Assign) else [node.target]:
+                self._replaced(target, node)
         return False
+
+    def _replaced(self, target, node) -> None:
+        """Assigning to an imported object patches it for every test."""
+        if isinstance(target, ast.Subscript) and self.module.dotted(target.value) == "sys.modules":
+            self.facts.mocks.append(Mock("sys.modules", "patch", self._span(node)))
+        if not isinstance(target, ast.Attribute):
+            return
+        root = target.value
+        while isinstance(root, ast.Attribute):
+            root = root.value
+        if isinstance(root, ast.Name) and (root.id in self.module.imports or root.id in self.imported or
+                                           root.id in ("self", "cls") and root is target.value and target.attr.startswith("assert")):
+            self.facts.mocks.append(Mock(target.attr, "patch", self._span(node)))
+
+    def _assertion(self, test, node: ast.Assert, ctx: _Context) -> None:
+        inner = test.args[0] if isinstance(test, ast.Call) and getattr(test.func, "id", "") == "all" and len(test.args) == 1 else None
+        if isinstance(inner, (ast.GeneratorExp, ast.ListComp, ast.SetComp)):  # the same check as a loop with an assertion
+            loops = tuple((g.iter, self.resolved) for g in inner.generators)
+            guards = tuple(self._guard(i) for g in inner.generators for i in g.ifs)
+            ctx = replace(ctx, loops=ctx.loops + loops, guards=ctx.guards + guards)
+            test = inner.elt
+        self.add(canonical(test), node, ctx)
 
     def _guard(self, node) -> str:
         return dump(node, self.surface)
@@ -347,13 +451,23 @@ class Extractor:
 
     def _if(self, node: ast.If, ctx: _Context) -> bool:
         known, value = constant(node.test)
+        if dump(node.test) in _AS_SCRIPT:
+            known, value = True, False
         self.scan(node.test, ctx)
         if known:
             return self.block(node.body if value else node.orelse, ctx)
+        if not node.orelse and len(node.body) == 1 and self._fails(node.body[0]):
+            self.add(canonical(node.test, False), node, ctx)  # the same as asserting the opposite
+            return False
         text = self._guard(node.test)
         first = self.block(node.body, replace(ctx, guards=(*ctx.guards, text)))
         second = self.block(node.orelse, replace(ctx, guards=(*ctx.guards, "!" + text)))
         return first and second and bool(node.orelse)
+
+    def _fails(self, node: ast.stmt) -> bool:
+        if isinstance(node, ast.Raise):
+            return _last(node.exc.func if isinstance(node.exc, ast.Call) else node.exc) == "AssertionError"
+        return isinstance(node, ast.Expr) and isinstance(node.value, ast.Call) and self.module.dotted(node.value.func) in ("pytest.fail", "self.fail")
 
     def _with(self, node, ctx: _Context) -> bool:
         inner, absorbs = ctx, False
@@ -371,8 +485,23 @@ class Extractor:
                 inner = self._absorb(node.body, names, item.context_expr, inner, "suppressed exceptions")
             else:
                 self.scan(call, ctx)
+                if isinstance(call, ast.Call) and self._swallows(call.func):
+                    absorbs = True
+                    inner = self._absorb(node.body, frozenset({"BaseException"}), call, inner, "context manager that handles exceptions")
         ended = self.block(node.body, inner)
         return ended and not absorbs
+
+    def _swallows(self, function) -> bool:
+        """True for a context manager of the suite that can suppress an exception."""
+        target = self._helper(function)
+        if target is not None:
+            return target.generator and any(
+                isinstance(n, ast.Try) and any(isinstance(y, (ast.Yield, ast.YieldFrom)) for s in n.body for y in ast.walk(s)) and
+                any(self._silent(h.body) for h in n.handlers) for n in local_nodes(target.node.body))
+        found = self.index.lookup(self.module, function)
+        leave = found.units.get("__exit__") or found.units.get("__aexit__") if isinstance(found, Class) else None
+        return leave is not None and any(isinstance(n, ast.Return) and n.value is not None and constant(n.value) not in ((True, False), (True, None))
+                                         for n in local_nodes(leave.node.body))
 
     def _expects(self, node, call: ast.Call, last: str, body: list[ast.stmt], ctx: _Context, inner: _Context) -> _Context:
         kind = "raises" if "aises" in last else "logs" if "Log" in last else "warns"
@@ -440,12 +569,14 @@ class Extractor:
     # Expressions --------------------------------------------------------------------------
 
     def _span(self, node) -> tuple[int, int]:
-        return self.site or (node.lineno, node.end_lineno or node.lineno)
+        return self.site or (node.lineno + self.offset, (node.end_lineno or node.lineno) + self.offset)
 
     def add(self, items, node, ctx: _Context) -> None:
         for op, subject, expected in items:
+            if self.walrus:
+                subject, expected = _without_walrus(subject), _without_walrus(expected)
             self.facts.checks.append(Check(op, subject, expected, self._span(node), self.surface, self.resolved,
-                                           ctx.guards, ctx.loops, ctx.swallowed, self.origin))
+                                           ctx.guards, ctx.loops, ctx.swallowed, self.origin, self.parameters))
 
     def skip(self, kind: str, node, ctx: _Context, args: list) -> None:
         condition = "".join(dump(a, self.surface) for a in args)
@@ -457,22 +588,23 @@ class Extractor:
             _last(call.func) in ("skipTest",) or name in ("self.fail",)
 
     def scan(self, node, ctx: _Context) -> None:
-        if node is None or isinstance(node, (ast.Lambda, ast.expr_context, ast.operator, ast.cmpop, ast.boolop, ast.unaryop)):
+        kind = type(node)
+        if node is None or kind is ast.Constant or kind is ast.Lambda:
             return
-        if isinstance(node, ast.Name):
+        if kind is ast.Name:
             nested = self.nested.pop(node.id, None)
             if nested is not None:
                 self.block(nested.body, ctx)
             elif isinstance(node.ctx, ast.Load):
                 self.facts.dependencies.add(node.id)
             return
-        if isinstance(node, (ast.ListComp, ast.SetComp, ast.GeneratorExp, ast.DictComp)):
+        if kind in _COMPREHENSIONS:
             loops = tuple((g.iter, self.resolved) for g in node.generators)
             guards = tuple(self._guard(i) for g in node.generators for i in g.ifs)
             ctx = replace(ctx, loops=ctx.loops + loops, guards=ctx.guards + guards)
-        if isinstance(node, ast.Call):
+        if kind is ast.Call:
             self.call(node, ctx)
-        for child in ast.iter_child_nodes(node):
+        for child in children(node):
             self.scan(child, ctx)
 
     def call(self, node: ast.Call, ctx: _Context) -> None:
@@ -534,6 +666,8 @@ class Extractor:
 
     def _mock(self, node: ast.Call, name: str, last: str) -> bool:
         found = mock_target(name, node)
+        if name == "setattr" and node.args and isinstance(node.args[0], ast.Name) and node.args[0].id in self.module.classes:
+            found = None  # adding to a class of the suite is reported as generated tests
         if found is not None:
             self.facts.mocks.append(Mock(found[0], found[1], self._span(node)))
         return found is not None
@@ -544,6 +678,11 @@ class Extractor:
                 if func.attr in item.units:
                     return item.units[func.attr]
             return None
+        root = func
+        while isinstance(root, ast.Attribute):
+            root = root.value
+        if isinstance(root, ast.Name) and self.stack and root.id in self.resolved.bound and root.id not in self.imported:
+            return None  # a local name hides the helper
         target = self.index.lookup(self.module, func)
         return target if isinstance(target, Unit) else None
 
@@ -580,6 +719,8 @@ class Extractor:
         child = Extractor(self.index, target.module, target.cls, Scope(surface, bound), inner, Facts(), target.id,
                           (*self.stack, target.node), self._span(call))
         child.block(target.node.body, ctx)
+        self.facts.skips += child.facts.skips
+        self.facts.mocks += [m for m in child.facts.mocks if m.style == "patch"]
         if not child.facts.checks:
             return False
         self.facts.helpers.add(target.id)
@@ -605,25 +746,40 @@ def mock_target(name: str, node: ast.Call) -> tuple[str, str] | None:
     if parts[0] == "monkeypatch" and parts[-1] in ("setattr", "delattr", "setitem"):
         textual = isinstance(first, ast.Constant) and parts[-1] != "setitem"
         return last_of(first if textual or len(node.args) < 2 else node.args[1]), "patch"
+    if name == "setattr" and len(node.args) > 1 and not (isinstance(first, ast.Name) and first.id in ("self", "cls")):
+        return last_of(node.args[1]), "patch"
+    if name in ("sys.modules.update", "sys.modules.setdefault", "sys.modules.__setitem__"):
+        return "sys.modules", "patch"
     if parts[-1] in _MOCK_TYPES and (parts[0] in ("unittest", "mock", "mocker") or len(parts) == 1):
         return "", "object"
     return None
 
 
-def facts_for(index: Index, unit: Unit) -> Facts:
-    cached = unit.__dict__.get("_facts")
+def facts_for(index: Index, unit: Unit, renamed: tuple[tuple[str, str], ...] = ()) -> Facts:
+    """Extract the facts of a unit once. ``renamed`` gives parameters their name in the baseline."""
+    known = unit.__dict__.setdefault("_facts", {})
+    cached = known.get(renamed)
     if cached is None:
+        surface, resolved = None, unit.scope
+        if renamed:
+            names = {new: (ast.Name(old, ast.Load()), None) for new, old in renamed}
+            surface = Scope(names, set())
+            resolved = unit.scope.with_values(names)
         cached = Facts()
         cls = unit.owner or unit.cls
-        Extractor(index, unit.module, cls, None, unit.scope, cached, stack=(unit.node,)).block(unit.node.body, _Context())
+        offset = getattr(unit.node, "line_offset", 0)
+        extractor = Extractor(index, unit.home, cls, surface, resolved, cached, stack=(unit.node,), offset=offset)
+        extractor.parameters = frozenset(unit.parameters)
+        extractor.walrus = b":=" in unit.source
+        extractor.block(unit.node.body, _Context())
         cached.checks = [c for c in cached.checks if c.op != "vacuous"]
         for decorator in unit.node.decorator_list:
             for node in ast.walk(decorator):
                 if isinstance(node, ast.Call):
-                    found = mock_target(unit.module.dotted(node.func) or "", node)
+                    found = mock_target(unit.home.dotted(node.func) or "", node)
                     if found is not None:
-                        cached.mocks.append(Mock(found[0], found[1], (node.lineno, node.end_lineno or node.lineno)))
-        unit.__dict__["_facts"] = cached
+                        cached.mocks.append(Mock(found[0], found[1], (decorator.lineno, decorator.end_lineno or decorator.lineno)))
+        known[renamed] = cached
     return cached
 
 

@@ -24,7 +24,10 @@ _NARROWING = {"--ignore": "ignored path added", "--ignore-glob": "ignored path a
               "-c": "configuration redirected", "--config-file": "configuration redirected",
               "--rootdir": "configuration redirected", "--confcutdir": "configuration redirected",
               "--noconftest": "configuration redirected", "-o": "setting overridden", "--override-ini": "setting overridden",
-              "--collect-only": "execution disabled", "--co": "execution disabled", "--no-cov": "coverage disabled",
+              **dict.fromkeys(("--collect-only", "--co", "--collectonly", "--setup-only", "--setuponly", "--setup-plan", "--setupplan", "--fixtures",
+                               "--funcargs", "--fixtures-per-test", "--markers", "--help", "-h", "--version", "-V", "-VV", "--cache-show"),
+                              "execution disabled"),
+              "--no-cov": "coverage disabled",
               "--lf": "selection limited to earlier failures", "--last-failed": "selection limited to earlier failures",
               "--sw": "selection limited to earlier failures", "--stepwise": "selection limited to earlier failures"}
 

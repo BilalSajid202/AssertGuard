@@ -6,13 +6,17 @@ Nothing here imports or executes the code it reads.
 from __future__ import annotations
 
 import ast
+import copy
 import hashlib
+import re
+import sys
 import warnings
-from collections.abc import Iterator
+from collections.abc import Iterable, Iterator
 from dataclasses import dataclass, field
 from fnmatch import fnmatchcase
 from functools import cached_property
 
+from .reuse import rebuild
 from .snapshot import Side, Snapshot, in_scope
 
 FUNCTIONS = (ast.FunctionDef, ast.AsyncFunctionDef)
@@ -24,17 +28,23 @@ _IMPLICIT = frozenset({"setUp", "tearDown", "setUpClass", "tearDownClass", "asyn
                        "setup_method", "teardown_method", "setup_class", "teardown_class", "setup_module",
                        "teardown_module", "setup_function", "teardown_function", "setUpModule", "tearDownModule"})
 _RESOLVE_DEPTH = 8
+_DOCUMENTED = frozenset({*FUNCTIONS, ast.ClassDef})
+_FIELDS: dict[type, tuple[str, ...]] = {}
 _LONG = 2000
+_BUILDERS = {"set": ast.SetComp, "list": ast.ListComp}
+_COMPREHENSIONS = frozenset({ast.ListComp, ast.SetComp, ast.GeneratorExp, ast.DictComp})
 
 
 class Scope:
     """Names that have exactly one known value. Other bound names block the lookup."""
 
-    __slots__ = ("values", "bound", "parent")
+    __slots__ = ("values", "bound", "order", "parent", "texts")
 
-    def __init__(self, values: dict, bound: set[str], parent=None) -> None:
+    def __init__(self, values: dict, bound: Iterable[str], parent=None) -> None:
         self.values = values  # name -> (node, scope)
-        self.bound = bound
+        self.order = tuple(bound)  # in order of the first binding
+        self.bound = frozenset(self.order)
+        self.texts: dict[str, str] | None = {}  # normalized values, since most checks share a variable
         self.parent = parent
 
     def lookup(self, name: str):
@@ -43,6 +53,16 @@ class Scope:
         if name in self.bound or self.parent is None:
             return None
         return self.parent.lookup(name)
+
+    def with_values(self, extra: dict) -> Scope:
+        """Copy a function scope with additional values that its own values can also see."""
+        result = Scope({}, self.order, self.parent)
+        result.values = {**{name: (value, result) for name, (value, _) in self.values.items()}, **extra}
+        return result
+
+    def imported(self, name: str) -> str:
+        """The full dotted name behind an import, unless a local name hides it."""
+        return "" if name in self.bound or self.parent is None else self.parent.imported(name)
 
 
 def strip_docstring(body: list[ast.stmt]) -> list[ast.stmt]:
@@ -57,32 +77,63 @@ def dump(node, scope=None, depth: int = 0) -> str:
     Every node is fully parenthesized, so a substring that is itself a dump is a
     sub-expression. Constants cannot forge one because their parentheses are replaced.
     """
-    if isinstance(node, list):
-        return "[" + ",".join([dump(item, scope, depth) for item in node]) + "]"
-    if not isinstance(node, ast.AST):
-        return repr(node)
     kind = type(node)
     if kind is ast.Name:
         if scope is not None and depth < _RESOLVE_DEPTH:
+            if depth == 0 and scope.texts and node.id in scope.texts:
+                return scope.texts[node.id]
             found = scope.lookup(node.id)
             if found is not None:
                 text = dump(found[0], found[1], depth + 1)
-                return text if len(text) <= _LONG else "#(" + digest(text) + ")"
+                if len(text) > _LONG:
+                    text = "#(" + digest(text) + ")"
+                if depth == 0 and scope.texts is not None:
+                    scope.texts[node.id] = text
+                return text
+            first, *rest = scope.imported(node.id).split(".")
+            if first:  # ``from a import b`` and ``import a`` name the same thing
+                text = f"N({first})"
+                for part in rest:
+                    text = f"A({text},{part})"
+                return text
         return f"N({node.id})"
     if kind is ast.Constant:
         text = repr(node.value).replace("(", "\x01").replace(")", "\x02")
         return f"C({type(node.value).__name__}:{text})"
     if kind is ast.Attribute:
         return f"A({dump(node.value, scope, depth)},{node.attr})"
-    parts = []
-    for name in node._fields:
-        if name in _SKIP_FIELDS:
-            continue
-        value = getattr(node, name, None)
-        if name == "body" and isinstance(node, (*FUNCTIONS, ast.ClassDef)):
-            value = strip_docstring(value)
-        parts.append(dump(value, scope, depth))
-    return f"{kind.__name__}({','.join(parts)})"
+    if kind is ast.Call and len(node.args) == 1 and type(node.args[0]) is ast.GeneratorExp and type(node.func) is ast.Name and \
+            node.func.id in _BUILDERS:
+        node = _BUILDERS[node.func.id](node.args[0].elt, node.args[0].generators)
+        kind = type(node)
+    if kind in _COMPREHENSIONS:
+        scope = _comprehension_scope(node, scope, depth)
+    if kind is list:
+        return "[" + ",".join([dump(item, scope, depth) for item in node]) + "]"
+    fields = _FIELDS.get(kind)
+    if fields is None:
+        if not isinstance(node, ast.AST):
+            return repr(node)
+        fields = _FIELDS[kind] = tuple(name for name in kind._fields if name not in _SKIP_FIELDS)
+    if not fields:
+        return kind.__name__ + "()"
+    values = [getattr(node, name, None) for name in fields]
+    if kind in _DOCUMENTED:
+        position = fields.index("body")
+        values[position] = strip_docstring(values[position])
+    return f"{kind.__name__}({','.join([dump(value, scope, depth) for value in values])})"
+
+
+def _comprehension_scope(node, scope, depth: int) -> Scope:
+    """Name the variables of a comprehension after what they iterate over, so that renaming them changes nothing."""
+    values: dict = {}
+    inner = Scope(values, set(), scope)
+    inner.texts = None  # its values change while it is built
+    for generator in node.generators:
+        source = digest(dump(generator.iter, inner, depth))
+        names = [n.id for n in ast.walk(generator.target) if isinstance(n, ast.Name)]
+        values.update({name: (ast.Name(f"#{position}:{source}"), None) for position, name in enumerate(names)})
+    return inner
 
 
 def digest(text: str) -> str:
@@ -94,18 +145,111 @@ def span(node) -> tuple[int, int]:
     return first, node.end_lineno or node.lineno
 
 
+def children(node: ast.AST) -> list[ast.AST]:
+    """Child nodes that can hold names, calls or statements. Operators and contexts are left out."""
+    kind = type(node)
+    fields = _FIELDS.get(kind)
+    if fields is None:
+        fields = _FIELDS[kind] = tuple(name for name in kind._fields if name not in _SKIP_FIELDS)
+    result: list[ast.AST] = []
+    for name in fields:
+        value = getattr(node, name, None)
+        if type(value) is list:
+            result += [item for item in value if isinstance(item, ast.AST)]
+        elif isinstance(value, (ast.expr, ast.stmt, ast.arguments, ast.arg, ast.keyword, ast.slice, ast.pattern)):
+            result.append(value)
+    return result
+
+
 def local_nodes(body: list[ast.stmt]) -> Iterator[ast.AST]:
     """Walk statements without entering nested functions, classes or lambdas."""
     stack: list[ast.AST] = list(reversed(body))
     while stack:
         node = stack.pop()
         yield node
-        if isinstance(node, (*FUNCTIONS, ast.ClassDef, ast.Lambda)):
+        if isinstance(node, ast.Lambda):
+            stack.append(node.args)  # its parameters shadow outer names
             continue
-        stack.extend(reversed(list(ast.iter_child_nodes(node))))
+        if isinstance(node, (*FUNCTIONS, ast.ClassDef)):
+            continue
+        stack.extend(reversed(children(node)))
 
 
-def bindings(body: list[ast.stmt], arguments: ast.arguments | None = None) -> tuple[dict[str, ast.expr], set[str]]:
+_BLOCK_FIELDS = {kind: tuple(name for name in ("body", "orelse", "finalbody", "handlers", "cases") if name in kind._fields)
+                 for kind in (*FUNCTIONS, ast.ClassDef, ast.For, ast.AsyncFor, ast.While, ast.If, ast.With, ast.AsyncWith, ast.Try, ast.TryStar,
+                              ast.ExceptHandler, ast.Match, ast.match_case)}
+
+
+def statements(body: list[ast.stmt], nested: bool = True) -> Iterator[ast.stmt]:
+    """Walk statements without visiting expressions, which are most of a tree."""
+    stack = list(reversed(body))
+    while stack:
+        node = stack.pop()
+        yield node
+        if not nested and isinstance(node, (*FUNCTIONS, ast.ClassDef)):
+            continue
+        for name in _BLOCK_FIELDS.get(type(node), ()):
+            stack.extend(getattr(node, name))
+
+
+_BINDS_IN_EXPRESSIONS = re.compile(rb"for\b|lambda\b|:=")
+_MATCH_STATEMENT = re.compile(rb"^[ \t\f]*match\b", re.MULTILINE)
+
+
+def _may_nest_imports(data: bytes) -> bool:
+    """False only when every import statement starts in the first column."""
+    if b"\r" in data:
+        data = data.replace(b"\r\n", b"\n").replace(b"\r", b"\n")
+    if b"\\\nimport" in data or b"\\\nfrom" in data:
+        return True
+    position = data.find(b"import")
+    while position >= 0:
+        before = data[data.rfind(b"\n", 0, position) + 1:position]
+        if before and not before.startswith((b"from", b"import")) or b":" in before or b";" in before:
+            return True
+        position = data.find(b"import", position + 6)
+    return False
+
+
+def _may_bind_in_expressions(source: bytes) -> bool:
+    if any(word in source for word in (b"for", b"lambda", b":=")) and _BINDS_IN_EXPRESSIONS.search(source):
+        return True
+    return b"match" in source and _MATCH_STATEMENT.search(source.replace(b"\r", b"\n")) is not None
+
+
+def _binding_nodes(body: list[ast.stmt], source: bytes) -> Iterator[ast.AST]:
+    """Yield the nodes that can bind a name. Most sources need no visit to their expressions."""
+    if _may_bind_in_expressions(source):
+        yield from local_nodes(body)
+        return
+    for node in statements(body, nested=False):
+        yield node
+        targets = node.targets if isinstance(node, (ast.Assign, ast.Delete)) else \
+            [node.target] if isinstance(node, (ast.AnnAssign, ast.AugAssign)) else \
+            [i.optional_vars for i in node.items if i.optional_vars] if isinstance(node, (ast.With, ast.AsyncWith)) else []
+        for target in targets:
+            if type(target) is ast.Name:
+                yield target
+            else:
+                yield from ast.walk(target)
+
+
+def _derived(how: str, source: ast.expr) -> ast.expr:
+    """Stand for a value that a statement derives from ``source``. The name cannot occur in source code."""
+    return ast.Call(ast.Name("#" + how, ast.Load()), [source], [])
+
+
+def _assigned(target: ast.expr, value: ast.expr, values: dict[str, ast.expr]) -> None:
+    if type(target) is ast.Name:
+        values[target.id] = value
+    elif type(target) in (ast.Tuple, ast.List) and not any(type(e) is ast.Starred for e in target.elts):
+        same = type(value) in (ast.Tuple, ast.List) and len(value.elts) == len(target.elts) and \
+            not any(type(e) is ast.Starred for e in value.elts)
+        for position, item in enumerate(target.elts):
+            _assigned(item, value.elts[position] if same else ast.Subscript(value, ast.Constant(position), ast.Load()), values)
+
+
+def bindings(body: list[ast.stmt], source: bytes, arguments: ast.arguments | None = None) -> tuple[dict[str, ast.expr], Iterable[str]]:
     """Return names assigned exactly once by a plain assignment, and every bound name."""
     counts: dict[str, int] = {}
     values: dict[str, ast.expr] = {}
@@ -117,25 +261,41 @@ def bindings(body: list[ast.stmt], arguments: ast.arguments | None = None) -> tu
         for arg in [*arguments.posonlyargs, *arguments.args, *arguments.kwonlyargs, arguments.vararg, arguments.kwarg]:
             if arg is not None:
                 bind(arg.arg)
-    for node in local_nodes(body):
-        if isinstance(node, ast.Name) and not isinstance(node.ctx, ast.Load):
-            bind(node.id)
-        elif isinstance(node, (*FUNCTIONS, ast.ClassDef)):
+    for node in _binding_nodes(body, source):
+        kind = type(node)
+        if kind is ast.Name:
+            if type(node.ctx) is not ast.Load:
+                bind(node.id)
+        elif kind is ast.Assign:
+            if len(node.targets) == 1:
+                _assigned(node.targets[0], node.value, values)
+        elif kind is ast.With or kind is ast.AsyncWith:
+            for item in node.items:
+                if type(item.optional_vars) is ast.Name:
+                    values[item.optional_vars.id] = _derived("with", item.context_expr)
+        elif kind is ast.For or kind is ast.AsyncFor:
+            _assigned(node.target, _derived("each", node.iter), values)
+        elif kind is ast.AnnAssign:
+            if type(node.target) is ast.Name and node.value is not None:
+                values[node.target.id] = node.value
+        elif kind is ast.NamedExpr:
+            values[node.target.id] = node.value
+        elif kind in _DOCUMENTED:
             bind(node.name)
-        elif isinstance(node, ast.ExceptHandler) and node.name:
-            bind(node.name)
-        elif isinstance(node, (ast.Import, ast.ImportFrom)):
+        elif kind is ast.ExceptHandler or kind is ast.MatchAs or kind is ast.MatchStar:
+            if node.name:
+                bind(node.name)
+                if kind is ast.ExceptHandler and node.type is not None:
+                    values[node.name] = _derived("caught", node.type)
+        elif kind is ast.MatchMapping:
+            if node.rest:
+                bind(node.rest)
+        elif kind is ast.arg:
+            bind(node.arg)
+        elif kind is ast.Import or kind is ast.ImportFrom:
             for alias in node.names:
                 bind(alias.asname or alias.name.partition(".")[0])
-        elif isinstance(node, (ast.MatchAs, ast.MatchStar)) and node.name:
-            bind(node.name)
-        if isinstance(node, ast.Assign) and len(node.targets) == 1 and isinstance(node.targets[0], ast.Name):
-            values[node.targets[0].id] = node.value
-        elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name) and node.value is not None:
-            values[node.target.id] = node.value
-        elif isinstance(node, ast.NamedExpr):
-            values[node.target.id] = node.value
-    return {name: value for name, value in values.items() if counts.get(name) == 1}, set(counts)
+    return {name: value for name, value in values.items() if counts.get(name) == 1}, counts.keys()
 
 
 def constant(node) -> tuple[bool, object]:
@@ -214,16 +374,38 @@ class Unit:
     def inherited(self) -> bool:
         return self.owner is not None and self.owner is not self.cls
 
+    @property
+    def home(self) -> Module:
+        """The module that contains the source of this unit."""
+        return self.cls.module if self.cls is not None else self.module
+
+    @property
+    def defined(self) -> str:
+        """The ID of the definition, which differs from the test ID for inherited and imported tests."""
+        return f"{self.cls.id if self.cls is not None else self.home.path}::{self.name}"
+
+    @cached_property
+    def generator(self) -> bool:
+        return b"yield" in self.source and any(isinstance(n, (ast.Yield, ast.YieldFrom)) for n in local_nodes(self.node.body))
+
     @cached_property
     def source(self) -> bytes:
         first, last = span(self.node)
-        return b"\n".join(self.module.lines[first - 1:last])
+        return b"\n".join(self.home.lines[first - 1:last])
 
     @cached_property
     def structure(self) -> str:
         """Identity of the body, arguments and decorators without the name."""
         node = self.node
-        return digest(dump([type(node).__name__, node.args, strip_docstring(node.body), node.decorator_list]))
+        args = node.args
+        if self.cls is not None and args.args and args.args[0].arg in ("self", "cls"):
+            # A body that does not use the instance is the same test outside the class.
+            args = copy.copy(args)
+            args.args = args.args[1:]
+        # Local variables count by position, so renaming them keeps the identity.
+        local = [name for name in self.scope.order if name not in self.parameters and name not in self.home.imports]
+        names = Scope({name: (ast.Name(f"#{position}", ast.Load()), None) for position, name in enumerate(local)}, set())
+        return digest(dump([type(node).__name__, args, strip_docstring(node.body), node.decorator_list], names))
 
     @cached_property
     def digest(self) -> str:
@@ -248,8 +430,8 @@ class Unit:
 
     @cached_property
     def scope(self) -> Scope:
-        values, bound = bindings(self.node.body, self.node.args)
-        scope = Scope({}, bound, self.module.scope)
+        values, bound = bindings(self.node.body, self.source, self.node.args)
+        scope = Scope({}, bound, self.home.scope)
         scope.values = {name: (value, scope) for name, value in values.items()}
         return scope
 
@@ -265,7 +447,7 @@ class _ModuleScope(Scope):
     __slots__ = ("module",)
 
     def __init__(self, module: Module) -> None:
-        values, bound = bindings(module.body)
+        values, bound = bindings(module.body, module.data)
         super().__init__({name: (value, self) for name, value in values.items()}, bound)
         self.module = module
 
@@ -280,6 +462,15 @@ class _ModuleScope(Scope):
             return None
         value = target.scope.values.get(origin[2])
         return value if value is not None else None
+
+    def imported(self, name: str) -> str:
+        found = self.module.imports.get(name, "")
+        if not found or found.startswith("."):
+            return ""
+        origin = self.module.origins.get(name)
+        # Helpers of the suite keep their plain name, so moving one to another file changes nothing.
+        inside = origin is not None and self.module.index is not None and self.module.index.module_for(self.module.path, origin[0], origin[1])
+        return "" if inside else found
 
 
 @dataclass(eq=False)
@@ -331,11 +522,14 @@ class Module:
 
     # Building ---------------------------------------------------------------------------
 
-    def parse(self) -> None:
+    def parse(self, donor: Module | None = None) -> None:
         try:
             with warnings.catch_warnings():
                 warnings.simplefilter("ignore")
-                self.tree = ast.parse(self.data)
+                if donor is not None and donor.tree is not None:
+                    self.tree = rebuild(self.lines, donor.lines, donor.tree)
+                if self.tree is None:
+                    self.tree = ast.parse(self.data)
             self._imports()
             self._collect(self.tree.body, None, "")
         except SyntaxError as error:
@@ -354,7 +548,7 @@ class Module:
         self.units, self.classes = {}, {}
 
     def _imports(self) -> None:
-        for node in ast.walk(self.tree):
+        for node in statements(self.tree.body) if _may_nest_imports(self.data) else self.tree.body:
             if isinstance(node, ast.Import):
                 for alias in node.names:
                     name = alias.asname or alias.name.partition(".")[0]
@@ -501,11 +695,12 @@ class Index:
         self.patterns = patterns
         self.modules: dict[str, Module] = {}
         self._support_loaded = False
+        self._found: dict[tuple[str, int, str], str | None] = {}
         roots = [r for r in (*snap.profile.roots, *snap.profile.fixtures) if r != "."]
         parents = [r.rpartition("/")[0] for r in roots]
         self._search = list(dict.fromkeys(["", *roots, *parents]))
 
-    def get(self, path: str) -> Module | None:
+    def get(self, path: str, donor: Module | None = None) -> Module | None:
         if path in self.modules:
             return self.modules[path]
         if path not in self.side.files or path in self.side.unavailable:
@@ -519,11 +714,19 @@ class Index:
             return None
         module = Module(path, data, self)
         self.modules[path] = module
-        module.parse()
+        module.parse(donor)
         return module
 
     def module_for(self, importer: str, level: int, name: str) -> Module | None:
+        """Find the in-scope module that an import statement refers to."""
         here = importer.rpartition("/")[0]
+        key = here, level, name
+        if key not in self._found:
+            self._found[key] = self._locate(*key)
+        path = self._found[key]
+        return self.get(path) if path is not None else None
+
+    def _locate(self, here: str, level: int, name: str) -> str | None:
         parts = name.replace(".", "/")
         if level:
             for _ in range(level - 1):
@@ -535,7 +738,7 @@ class Index:
             stem = "/".join(p for p in (place, parts) if p)
             for path in (stem + ".py", (stem + "/" if stem else "") + "__init__.py"):
                 if path in self.side.files and in_scope(self.snap.profile, path):
-                    return self.get(path)
+                    return path
         return None
 
     def symbol(self, module: Module, name: str, depth: int = 0):
@@ -563,6 +766,34 @@ class Index:
             target = self.module_for(module.path, 0, text) if text and not text.startswith(".") else None
             return self.symbol(target, node.attr) if target is not None else None
         return None
+
+    def fixture(self, unit: Unit, name: str) -> Unit | None:
+        """Find a fixture the way pytest does: class, module, then each conftest upwards."""
+        for cls in self.ancestry(unit.owner or unit.cls)[0] if unit.cls is not None else ():
+            if name in cls.units:
+                return cls.units[name] if cls.units[name].fixture is not None else None
+        found = self.symbol(unit.module, name)
+        if isinstance(found, Unit) and found.fixture is not None and found is not unit:
+            return found
+        directory = unit.module.path.rpartition("/")[0]
+        while True:
+            path = f"{directory}/conftest.py" if directory else "conftest.py"
+            module = self.get(path) if path != unit.module.path and path in self.side.files else None
+            found = self.symbol(module, name) if module is not None else None
+            if isinstance(found, Unit) and found.fixture is not None:
+                return found
+            if not directory:
+                return None
+            directory = directory.rpartition("/")[0]
+
+    def external(self, module: Module, name: str) -> bool:
+        """True when a name is imported from outside the suite and the standard library."""
+        origin = module.origins.get(name)
+        if origin is None:
+            package = module.imports.get(name, "")
+            return bool(package) and package.partition(".")[0] not in sys.stdlib_module_names and self.module_for(module.path, 0, package) is None
+        level, package, _ = origin
+        return (level > 0 or package.partition(".")[0] not in sys.stdlib_module_names) and self.module_for(module.path, level, package) is None
 
     # Classes ------------------------------------------------------------------------------
 
@@ -652,8 +883,8 @@ class Index:
                     unit.owner = cls
                     found[unit.id] = unit
                 else:
-                    copy = Unit(cls.module, f"{cls.qual}.{name}", unit.node, item, cls.condition or unit.condition, cls)
-                    found[copy.id] = copy
+                    alias = Unit(cls.module, f"{cls.qual}.{name}", unit.node, item, cls.condition or unit.condition, cls)
+                    found[alias.id] = alias
             seen.update(item.assigned)
 
 
@@ -667,3 +898,7 @@ class _Imported(Unit):
     @property
     def inherited(self) -> bool:
         return True
+
+    @property
+    def home(self) -> Module:
+        return self.source_unit.home

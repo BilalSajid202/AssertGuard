@@ -5,7 +5,21 @@ from __future__ import annotations
 from collections import defaultdict
 from dataclasses import dataclass, field
 
-from .pyindex import Unit
+from .evidence import Evidence
+
+
+@dataclass(frozen=True)
+class Stub:
+    """What matching and reporting need to know about a test without its syntax tree."""
+
+    id: str
+    path: str
+    name: str
+    structure: str
+    digest: str
+    span: tuple[int, int]
+    checks: bool = False  # known only for files that exist in both snapshots
+    evidence: Evidence | None = None
 
 
 @dataclass
@@ -16,27 +30,28 @@ class Matches:
     added: list[str] = field(default_factory=list)
 
 
-def match(base: dict[str, Unit], candidate: dict[str, Unit], renamed: dict[str, str]) -> Matches:
-    """Exact IDs first, then unique identical structure, then the same name in a renamed file."""
+def match(base: dict[str, Stub], candidate: dict[str, Stub], renamed: dict[str, str]) -> Matches:
+    """Match tests whose exact IDs differ: unique identical structure, then names."""
     result = Matches()
-    result.pairs = [(key, key) for key in base if key in candidate]
-    left = {key: unit for key, unit in base.items() if key not in candidate}
-    right = {key: unit for key, unit in candidate.items() if key not in base}
+    left, right = dict(base), dict(candidate)
 
     def pair(old: str, new: str) -> None:
         result.pairs.append((old, new))
         del left[old], right[new]
 
+    for key in base:
+        if key in right:
+            pair(key, key)
     groups: dict[str, tuple[list[str], list[str]]] = defaultdict(lambda: ([], []))
-    for key, unit in left.items():
-        groups[unit.structure][0].append(key)
-    for key, unit in right.items():
-        groups[unit.structure][1].append(key)
-    for olds, news in list(groups.values()):
+    for key, stub in left.items():
+        groups[stub.structure][0].append(key)
+    for key, stub in right.items():
+        groups[stub.structure][1].append(key)
+    for olds, news in groups.values():
         if not olds or not news:
             continue
         if len(olds) >= len(news):
-            names = defaultdict(lambda: ([], []))
+            names: dict[str, tuple[list[str], list[str]]] = defaultdict(lambda: ([], []))
             for key in olds:
                 names[base[key].name][0].append(key)
             for key in news:
@@ -46,8 +61,8 @@ def match(base: dict[str, Unit], candidate: dict[str, Unit], renamed: dict[str, 
                     pair(same_old[0], same_new[0])
                 elif same_old and same_new:
                     # Repeated names, for example one method in many classes: use the file and qualified name.
-                    for old in list(same_old):
-                        target = renamed.get(base[old].module.path, base[old].module.path) + "::" + old.partition("::")[2]
+                    for old in same_old:
+                        target = renamed.get(base[old].path, base[old].path) + "::" + old.partition("::")[2]
                         if target in same_new and target in right:
                             pair(old, target)
         olds = [key for key in olds if key in left]
@@ -63,6 +78,17 @@ def match(base: dict[str, Unit], candidate: dict[str, Unit], renamed: dict[str, 
         target = f"{renamed[path]}::{qual}" if path in renamed else ""
         if target in right:
             pair(key, target)
+    # The same function name, used once in the file, with another class or style. The comparison of
+    # the two tests then reports every check that is really gone.
+    names = defaultdict(lambda: ([], []))
+    for key in left:
+        if base[key].checks:
+            names[renamed.get(base[key].path, base[key].path), base[key].name][0].append(key)
+    for key in right:
+        names[candidate[key].path, candidate[key].name][1].append(key)
+    for olds, news in names.values():
+        if len(olds) == len(news) == 1:
+            pair(olds[0], news[0])
     result.removed = sorted(left)
     result.added = sorted(right)
     return result

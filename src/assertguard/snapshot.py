@@ -5,7 +5,6 @@ from __future__ import annotations
 import hashlib
 import os
 import stat
-from collections.abc import Callable
 from dataclasses import dataclass, field
 
 from .gitio import Git, decode, encode_native
@@ -42,7 +41,10 @@ class Side:
     git: Git
     files: dict[str, File]
     unavailable: set[str] = field(default_factory=set)
-    limit: Callable[[str], int] = lambda path: MAX_FILE
+    profile: Profile | None = None
+
+    def limit(self, path: str) -> int:
+        return MAX_FILE if self.profile is None or in_scope(self.profile, path) else MAX_OTHER
 
     def load(self, paths: list[str]) -> list[str]:
         """Read blobs in one batch. Return the paths that are missing or too large."""
@@ -273,23 +275,20 @@ def capture(git: Git, profile: Profile, *, everything: bool = False) -> Snapshot
     def wanted(path: str) -> bool:
         return everything or in_scope(profile, path)
 
-    def limit(path: str) -> int:
-        return MAX_FILE if in_scope(profile, path) else MAX_OTHER
-
-    base = Side(git, {path: File(mode, oid) for path, (mode, oid) in base_tree.items()}, limit=limit)
+    base = Side(git, {path: File(mode, oid) for path, (mode, oid) in base_tree.items()}, profile=profile)
     states: dict[str, str] = {}
     if live:
         for attempt in range(3):
-            tree = _Worktree(git, wanted, limit)
+            tree = _Worktree(git, wanted, base.limit)
             if tree.stable() and git.resolve("HEAD") == head_commit:
                 break
         else:
             raise Stop("SNAPSHOT_CHANGED")
         gaps += tree.gaps
-        candidate = Side(git, tree.files, tree.unavailable, limit)
+        candidate = Side(git, tree.files, tree.unavailable, profile)
         states = _reconcile(tree, base_tree, head_tree, gaps, wanted)
     else:
-        candidate = Side(git, {path: File(mode, oid) for path, (mode, oid) in head_tree.items()}, limit=limit)
+        candidate = Side(git, {path: File(mode, oid) for path, (mode, oid) in head_tree.items()}, profile=profile)
         _links(candidate, wanted, gaps)
     _links(base, wanted, gaps)
 

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import gc
 import os
 import signal
 import sys
@@ -135,6 +136,9 @@ def _terminate(signum, frame) -> NoReturn:
 
 
 def entry() -> NoReturn:
+    # Inputs are bounded and the process is short. Collecting cycles would only
+    # rescan the live syntax trees, which more than doubles the time of a large scan.
+    gc.disable()
     if hasattr(signal, "SIGTERM"):
         signal.signal(signal.SIGTERM, _terminate)
     try:

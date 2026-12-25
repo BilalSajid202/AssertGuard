@@ -43,3 +43,6 @@ exclude = ["tests/labeled"]
 [tool.ruff.lint]
 select = ["E", "F", "B", "I"]
 ignore = ["B905", "B007", "E741"]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/test_evasion.py" = ["E501"]

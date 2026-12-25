@@ -4,72 +4,50 @@ from __future__ import annotations
 
 from collections import Counter
 
-from .matching import match
+from .compare import ChangeResult, Comparer, HelperStub, PairTask
+from .evidence import Evidence
+from .matching import Stub, match
 from .model import Finding, Result
-from .pyindex import Index, Module, Unit, digest
-from .rules import added_fixture, ambiguous_move, compare_modules, compare_units, removed_helper, removed_test
-from .settings import compare_ignores, compare_settings, patterns_for
-from .snapshot import SETTINGS, Change, Snapshot, in_scope, is_document, under
+from .pyindex import digest
+from .settings import compare_settings, patterns_for
+from .snapshot import SETTINGS, Snapshot, in_scope, is_document, under
 from .waivers import apply_waivers
+
+_RULES = frozenset(f"AG{n:03}" for n in range(1, 11))
 
 
 def scan(snap: Snapshot, result: Result, waivers: list[dict]) -> None:
     findings = list(snap.gaps)
-    base_patterns = patterns_for(snap, snap.base)
-    # Tests stay visible under the baseline patterns even when the candidate narrows its own.
-    old_index = Index(snap, snap.base, base_patterns)
-    new_index = Index(snap, snap.candidate, base_patterns.union(patterns_for(snap, snap.candidate)))
+    patterns = patterns_for(snap, snap.base)
     found, selection = compare_settings(snap)
     findings += found
-    findings += _roots(snap, base_patterns)
+    findings += _roots(snap, patterns)
 
+    comparer = Comparer(snap, patterns, patterns_for(snap, snap.candidate), selection)
     sources = [c for c in snap.changes if c.path.endswith(".py") or (c.previous or "").endswith(".py")]
     renamed = {c.previous: c.path for c in sources if c.previous}
-    old_tests: dict[str, Unit] = {}
-    new_tests: dict[str, Unit] = {}
-    old_helpers: dict[str, Unit] = {}
-    new_helpers: dict[str, Unit] = {}
-    pairs: list[tuple[Change, Module | None, Module | None]] = []
-    for change in sources:
-        before = None if change.status == "added" else old_index.get(change.previous or change.path)
-        after = None if change.status == "deleted" else new_index.get(change.path)
-        problem = [m for m in (before, after) if m is not None and m.problem]
-        if problem:
-            findings += [Finding(m.problem, file=m.path) for m in problem[-1:]]
-            continue
-        pairs.append((change, before, after))
-        for module, index, tests, helpers in ((before, old_index, old_tests, old_helpers), (after, new_index, new_tests, new_helpers)):
-            if module is None:
-                continue
-            own = index.tests(module)
-            tests.update(own)
-            nodes = {id(u.node) for u in own.values() if not u.inherited}
-            for unit in [*module.units.values(), *(u for c in module.classes.values() for u in c.units.values())]:
-                if id(unit.node) not in nodes:
-                    helpers[unit.id] = unit
-
+    parts: list[ChangeResult] = comparer.run(sources)
+    for part in parts:
+        findings += part.findings
+    old_tests = {stub.id: stub for part in parts for stub in part.old_tests}
+    new_tests = {stub.id: stub for part in parts for stub in part.new_tests}
     matches = match(old_tests, new_tests, renamed)
-    contexts = {(b.path, a.path) for _, b, a in pairs if b is not None and a is not None and b.context_key == a.context_key}
-    compared = 0
-    for old_id, new_id in matches.pairs:
-        old, new = old_tests[old_id], new_tests[new_id]
-        compared += 1
-        if (old.module.path, new.module.path) in contexts and old.source == new.source and not old.inherited:
-            continue
-        findings += compare_units(old_index, new_index, old, new, True, selection)
-    findings += [removed_test(old_tests[key]) for key in matches.removed]
-    findings += [ambiguous_move(old_tests[key]) for key in matches.ambiguous]
+    findings += [_missing("AMBIGUOUS_MOVE", old_tests[key], "several identical candidates") for key in matches.ambiguous]
+    helper_pairs, helper_findings = _helpers(comparer, parts, renamed)
+    findings += helper_findings
 
-    findings += _helpers(old_index, new_index, old_helpers, new_helpers, renamed, contexts, old_tests, new_tests)
-    texts = _Mentions(snap)
-    for _, before, after in pairs:
-        if after is not None:
-            shared = not old_index.patterns.file(before.path) if before is not None else False
-            findings += compare_modules(old_index, new_index, before, after, shared, texts)
-            if after.path.rpartition("/")[2] == "conftest.py":
-                findings += compare_ignores(old_index, new_index, before, after)
-            findings += _inheritance(old_index, new_index, before, after)
-        findings += _dynamic(before, after)
+    tasks: dict[tuple[str, str], tuple[list, list]] = {}
+    for position, pairs in ((0, matches.pairs), (1, helper_pairs)):
+        for old, new in pairs:
+            files = old.partition("::")[0], new.partition("::")[0]
+            tasks.setdefault(files, ([], []))[position].append((old, new))
+    extras = comparer.run([PairTask(*files, tuple(tests), tuple(helpers)) for files, (tests, helpers) in tasks.items()])
+    offers = _offers([*parts, *extras], [new_tests[key] for key in matches.added])
+    for extra in extras:
+        findings += extra.findings
+    findings = [f for f in findings if f.lost is None or not _still_checked(f, offers, renamed)]
+    findings += [_missing("AG004", old_tests[key], "test removed") for key in matches.removed
+                 if not _absorbed(old_tests[key], offers, renamed)]
     findings += _data_files(snap)
 
     result.findings = _fingerprint(findings)
@@ -77,73 +55,69 @@ def scan(snap: Snapshot, result: Result, waivers: list[dict]) -> None:
         if finding.code in _RULES:
             finding.disposition = "block" if finding.code in snap.profile.block else "review"
     counts = apply_waivers(waivers, result.findings)
-    _scope(snap, result, compared, len(matches.added), counts)
+    _scope(snap, result, sum(part.compared for part in parts) + len(matches.pairs), len(matches.added), counts)
 
 
-_RULES = frozenset(f"AG{n:03}" for n in range(1, 11))
+def _offers(parts: list[ChangeResult], added: list[Stub]) -> dict[str, list[Evidence]]:
+    """Checks that a file gained, from changed and from added tests."""
+    offers: dict[str, list[Evidence]] = {}
+    for key, value in [*((k, v) for part in parts for k, v in part.offers.items()), *((s.id, s.evidence) for s in added)]:
+        if value is not None and value.keys:
+            offers.setdefault(key.partition("::")[0], []).append(value)
+    return offers
 
 
-def _helpers(old_index: Index, new_index: Index, old: dict[str, Unit], new: dict[str, Unit], renamed: dict[str, str],
-             contexts: set, old_tests: dict[str, Unit], new_tests: dict[str, Unit]) -> list[Finding]:
+def _still_checked(finding: Finding, offers: dict[str, list[Evidence]], renamed: dict[str, str]) -> bool:
+    key, setup = finding.lost
+    return setup is not None and any(o.covers(key, setup) for o in offers.get(renamed.get(finding.file, finding.file), ()))
+
+
+def _absorbed(stub: Stub, offers: dict[str, list[Evidence]], renamed: dict[str, str]) -> bool:
+    """True when every check of a missing test is still made by tests that the same file gained."""
+    known = stub.evidence
+    return known is not None and known.complete and bool(known.keys) and all(
+        any(o.covers(key, known.setup) for o in offers.get(renamed.get(stub.path, stub.path), ())) for key in known.keys)
+
+
+def _missing(code: str, stub: Stub, kind: str) -> Finding:
+    return Finding(code, file=stub.path, test=stub.id, kind=kind, baseline=stub.span, material=stub.digest)
+
+
+def _helpers(comparer: Comparer, parts: list[ChangeResult], renamed: dict[str, str]) -> tuple[list[tuple[str, str]], list[Finding]]:
+    """Match helpers and fixtures that moved, and report the ones that vanished or took over."""
+    new = {stub.id: stub for part in parts for stub in part.new_helpers}
+    by_name: dict[str, list[HelperStub]] = {}
+    for stub in new.values():
+        by_name.setdefault(stub.name, []).append(stub)
+    pairs: list[tuple[str, str]] = []
     findings: list[Finding] = []
-    by_name: dict[str, list[Unit]] = {}
-    for unit in new.values():
-        by_name.setdefault(unit.name, []).append(unit)
-    used: set[str] = set()
-    for key, unit in old.items():
-        path, _, qual = key.partition("::")
-        target = new.get(key) or new.get(f"{renamed.get(path, path)}::{qual}")
-        if target is None and key in new_tests:
-            continue  # the helper became a collected test
+    for stub in (stub for part in parts for stub in part.old_helpers):
+        path, _, qual = stub.id.partition("::")
+        target = new.get(f"{renamed.get(path, path)}::{qual}")
         if target is None:
-            moved = [u for u in by_name.get(unit.name, []) if u.id not in old and (u.fixture is None) == (unit.fixture is None)]
+            moved = [u for u in by_name.get(stub.name, []) if u.fixture == stub.fixture]
+            if not moved:  # the same body in the same file under another name
+                moved = [u for u in new.values() if u.structure == stub.structure and u.fixture == stub.fixture and
+                         u.path == renamed.get(path, path)]
             target = moved[0] if len(moved) == 1 else None
         if target is None:
-            findings += removed_helper(old_index, unit)
-            continue
-        used.add(target.id)
-        if (unit.module.path, target.module.path) in contexts and unit.source == target.source:
-            continue
-        findings += compare_units(old_index, new_index, unit, target, False)
-    fixtures = {u.name for u in old.values() if u.fixture is not None}
-    fixtures |= {u.name for m in _conftests(old_index) for u in m.units.values() if u.fixture is not None}
-    for key, unit in new.items():
-        if key not in used and unit.fixture is not None:
-            findings += added_fixture(new_index, unit, unit.name in fixtures)
-    return findings
+            findings += stub.lost
+        else:
+            pairs.append((stub.id, target.id))
+    used = {target for _, target in pairs}
+    added = [stub for key, stub in new.items() if key not in used and (stub.fixture or stub.autouse)]
+    if added:
+        known = {name for part in parts for name in part.old_fixtures} | _conftest_fixtures(comparer)
+        for stub in added:
+            if stub.autouse or stub.name in known:
+                findings += stub.gained
+    return pairs, findings
 
 
-def _conftests(index: Index) -> list[Module]:
-    paths = [p for p in index.side.files if p.rpartition("/")[2] == "conftest.py" and in_scope(index.snap.profile, p)]
-    return [m for m in map(index.get, paths) if m is not None]
-
-
-def _inheritance(old_index: Index, new_index: Index, before: Module | None, after: Module) -> list[Finding]:
-    findings = []
-    for qual, cls in (before.classes if before is not None else {}).items():
-        new = after.classes.get(qual)
-        if new is None or not any(old_index.patterns.cls(p) for p in (cls.node.name,)):
-            continue
-        lost = set(old_index.ancestry(cls)[1]) - set(new_index.ancestry(new)[1]) - {"object", "ABC", "abc.ABC"}
-        if any(not name.endswith("TestCase") for name in lost):
-            findings.append(Finding("UNRESOLVED_INHERITANCE", file=after.path, test=cls.id))
-    return findings
-
-
-def _dynamic(before: Module | None, after: Module | None) -> list[Finding]:
-    """Report generated tests unless the construct and everything around it are unchanged."""
-    old = before.dynamic if before is not None else {}
-    new = after.dynamic if after is not None else {}
-    if not old and not new:
-        return []
-    same_context = before is not None and after is not None and before.context_key == after.context_key
-    if old.keys() == new.keys() and (same_context or all(key.startswith(("star:", "hook:")) for key in new)):
-        return []
-    module = after or before
-    changed = sorted(set(new) ^ set(old)) or sorted(new or old)
-    where_old = next((old[k] for k in changed if k in old), None)
-    where_new = next((new[k] for k in changed if k in new), None)
-    return [Finding("DYNAMIC_TESTS", file=module.path, baseline=where_old, candidate=where_new)]
+def _conftest_fixtures(comparer: Comparer) -> set[str]:
+    index = comparer.old
+    paths = [p for p in index.side.files if p.rpartition("/")[2] == "conftest.py" and in_scope(comparer.snap.profile, p)]
+    return {unit.name for module in map(index.get, paths) if module is not None for unit in module.units.values() if unit.fixture is not None}
 
 
 def _data_files(snap: Snapshot) -> list[Finding]:
@@ -180,30 +154,13 @@ def _roots(snap: Snapshot, patterns) -> list[Finding]:
     return findings
 
 
-class _Mentions:
-    """Does any in-scope file mention a name? Reads each file at most once."""
-
-    def __init__(self, snap: Snapshot) -> None:
-        self.snap = snap
-        self.data: list[tuple[str, bytes]] | None = None
-
-    def __call__(self, name: str) -> bool:
-        if self.data is None:
-            side = self.snap.candidate
-            paths = [p for p in side.files if p.endswith(".py") and _within_roots(self.snap, p)]
-            side.load(paths)
-            self.data = [(p, side.files[p].data or b"") for p in paths]
-        wanted = name.encode()
-        return sum(wanted in data for _, data in self.data) > 1
-
-
 def _fingerprint(findings: list[Finding]) -> list[Finding]:
     """Drop exact repeats and bind each finding to the code it describes."""
     unique: dict[tuple, Finding] = {}
     repeats: Counter = Counter()
     for finding in findings:
         place = (finding.code, finding.file, finding.test, finding.kind, finding.baseline, finding.candidate)
-        if finding.code in ("AG003", "AG006", "AG010", "AG007", "FIXTURE_CHANGED") and place in unique:
+        if finding.code in ("AG003", "AG005", "AG006", "AG010", "AG007", "FIXTURE_CHANGED") and place in unique:
             continue
         if place in unique:
             repeats[place] += 1
