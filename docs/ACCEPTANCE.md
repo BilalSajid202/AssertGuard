@@ -38,7 +38,7 @@ from the Windows host.
 | AGQ-05 | Sensitive input and control characters | No disclosure, no terminal sequences | Pass | `test_contract.py`, `test_scan.py`, `test_container.py` |
 | AGQ-06 | Both skill layouts against a stub runner | Same command, same decision for all exit codes | Pass with the stub. **Live hosts pending.** | `test_distribution.py::test_adapters_reach_the_same_decision` |
 | AGQ-07 | Project start-up side effect, each isolation option removed in turn | Nothing runs, replay refused | Pass | `test_container.py`, `test_reuse.py::test_workers_import_nothing_from_the_repository` |
-| AGQ-08 | 500 files and 5 MiB, exceeded limits | p95 of 5 s, bounded children, clean-up | Limits and clean-up pass. **Speed not confirmed.** | [Benchmark record](BENCHMARK.md), `test_container.py::test_timeout_is_inconclusive_and_cleans_up` |
+| AGQ-08 | 500 files and 5 MiB, exceeded limits | p95 of 5 s, bounded children, clean-up | Limits and clean-up pass. **Speed fails on the test laptop**: p95 of 7.25 s. | [Benchmark record](BENCHMARK.md), `test_container.py::test_timeout_is_inconclusive_and_cleans_up` |
 
 ## Delivery checklist (specification section 9)
 
@@ -61,7 +61,7 @@ settings or Git itself. 43 of them passed the scanner when first tried. All are 
 1. **Precision.** The specification requires 90% for blocking rules. All labeled sets together reach
    99%, but the engine was corrected against them. On first contact with unseen sets it was 74%.
 2. **Independent review** of this record and of the labels. The implementer wrote both.
-3. **Speed.** The full benchmark has to pass on the reference machine: four-core Linux with 16 GiB.
+3. **Speed.** The full benchmark failed on the test laptop (p95 of 7.25 s). It has to pass on the reference machine: four-core Linux with 16 GiB.
 4. **Live acceptance** of the two skills in Claude Code and Codex.
 5. **Platforms**: macOS arm64, Windows with Python 3.11 and 3.14, a glibc Linux host including replay.
 6. **License.** The owner has to choose one. See [LICENSES.md](LICENSES.md).

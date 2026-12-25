@@ -59,14 +59,25 @@ one rewrite that moved checks into a shared helper.
 Target: 500 changed files, 5 MiB, p95 of at most 5 s over 30 runs after 5 warm-ups, on a four-core Linux
 machine with 16 GiB.
 
-**Not confirmed.** The laptop used for testing was busy with other programs during the full run.
+**Not met on the test laptop.** Both full runs failed. In the last one, no run finished within 5 s.
+The reference machine has not been measured.
 
 | Run | Machine | Median | p95 | Plain `ast.parse` of the fixture |
 | --- | --- | --- | --- | --- |
 | 2 warm-ups, 8 runs, slightly earlier engine | quiet | 4.38 s | 4.49 s | 2.35 s, measured earlier that day |
 | 5 warm-ups, 30 runs, commit `158323e` | 100% busy | 7.17 s | 7.54 s | 9.97 s, measured afterwards |
+| **5 warm-ups, 30 runs, commit `b499702`** | below 30% load at the start | **5.88 s** | **7.25 s** | 4.26 s before, 3.06 s after |
 
 The last column does not involve AssertGuard. It shows how much slower the machine itself was.
+That may explain the difference to the short run, but it does not prove that the target would be met on a
+quiet machine.
+
+`158323e` and `b499702` were also run alternately, 10 times each: median 5.63 s and 5.92 s, fastest 5.46 s
+and 5.29 s. The ranges overlap, so the last change shows no clear slowdown. A small one cannot be excluded.
+
+Seconds of the last full run: 6.14, 5.879, 6.346, 6.343, 5.477, 7.252, 6.001, 5.777, 5.624, 5.881, 5.558,
+5.894, 5.809, 5.657, 5.378, 5.808, 6.66, 6.099, 5.461, 5.894, 5.794, 6.179, 7.716, 5.611, 6.042, 5.531,
+5.194, 6.956, 6.228, 5.587.
 
 | | |
 | --- | --- |
