@@ -1,0 +1,11 @@
+{
+  "engine": "docker",
+  "image": "sha256:0000000000000000000000000000000000000000000000000000000000000000",
+  "application": [
+    "payments"
+  ],
+  "source_paths": [
+    "src"
+  ],
+  "timeout_seconds": 300
+}

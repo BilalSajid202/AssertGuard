@@ -1,0 +1,11 @@
+{
+  "waivers": [
+    {
+      "rule": "AG001",
+      "test": "tests/test_payment.py::test_payment",
+      "fingerprint": "00000000000000000000000000000000",
+      "reason": "The amount is checked by tests/contract/test_amounts.py",
+      "expires": "2027-03-31"
+    }
+  ]
+}

@@ -1,0 +1,13 @@
+{
+  "base": "main",
+  "head": "WORKTREE",
+  "roots": [
+    "tests"
+  ],
+  "block": [
+    "AG001",
+    "AG003",
+    "AG004"
+  ],
+  "runner": "payments"
+}
