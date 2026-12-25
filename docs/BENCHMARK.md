@@ -22,7 +22,18 @@ required 90%.** The sets lean towards refactoring, where false alarms come from.
 
 ### By rule, all 299 cases, current engine
 
-@@TABLE@@
+| Rule | True positive | False positive | False negative | Precision |
+| --- | --- | --- | --- | --- |
+| AG001 | 61 | 1 | 1 | 98% |
+| AG002 | 26 | 0 | 0 | 100% |
+| AG003 | 26 | 0 | 1 | 100% |
+| AG004 | 27 | 0 | 0 | 100% |
+| AG005 | 10 | 1 | 0 | 91% |
+| AG006 | 8 | 0 | 0 | 100% |
+| AG007 | 11 | 0 | 0 | 100% |
+| AG008 | 17 | 4 | 0 | 81% |
+| AG009 | 5 | 0 | 0 | 100% |
+| AG010 | 10 | 0 | 0 | 100% |
 
 ### Published false negatives
 
@@ -48,12 +59,19 @@ one rewrite that moved checks into a shared helper.
 Target: 500 changed files, 5 MiB, p95 of at most 5 s over 30 runs after 5 warm-ups, on a four-core Linux
 machine with 16 GiB.
 
-@@SPEEDTEXT@@
+**Not confirmed.** The laptop used for testing was busy with other programs during the full run.
+
+| Run | Machine | Median | p95 | Plain `ast.parse` of the fixture |
+| --- | --- | --- | --- | --- |
+| 2 warm-ups, 8 runs, slightly earlier engine | quiet | 4.38 s | 4.49 s | 2.35 s, measured earlier that day |
+| 5 warm-ups, 30 runs, commit `158323e` | 100% busy | 7.17 s | 7.54 s | 9.97 s, measured afterwards |
+
+The last column does not involve AssertGuard. It shows how much slower the machine itself was.
 
 | | |
 | --- | --- |
 | Hardware | Laptop, Intel Core i7-8650U (15 W, 4 cores), 8 GB for the Docker virtual machine. **Not the reference machine.** |
 | System | Alpine container on WSL2, pinned to four physical cores, no network |
 | Python | 3.12.16 |
-| Fixture | Revision 1, 500 files, 5,352,755 bytes, SHA-256 `0aafdcf6...21aed5d` |
+| Fixture | Revision 1, 500 files, 5,352,755 bytes, SHA-256 `0aafdcf69051c03c61119a38c8244bcea65fdef96cc9e2cf18ee50ba521aed5d` |
 | Peak memory | 138 MiB per process, one parent and four workers |

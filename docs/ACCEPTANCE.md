@@ -2,10 +2,10 @@
 
 | | |
 | --- | --- |
-| Candidate | AssertGuard 1.0.0, engine at commit `158323e` (tree `src` = `190a4f91`) |
+| Candidate | AssertGuard 1.0.0, engine at commit `b499702` (tree `src` = `45c9c3d4`) |
 | Date | 2026-12-25 |
 | Recorded by | The implementer (Claude Code). **No independent reviewer has signed this record.** |
-| Automated result | Windows 11, Python 3.12: 876 passed, 2 skipped. Linux, Python 3.11, 3.12, 3.13 and 3.14: 852 passed, 2 skipped each. |
+| Automated result | Windows 11, Python 3.12: 898 passed, 2 skipped. Linux, Python 3.11, 3.12, 3.13 and 3.14: 874 passed, 2 skipped each. |
 
 The skips on Windows are symbolic links and control characters in file names, which run on Linux. The
 skips on Linux are directory junctions, which run on Windows, and the container tests, which were run
@@ -38,7 +38,7 @@ from the Windows host.
 | AGQ-05 | Sensitive input and control characters | No disclosure, no terminal sequences | Pass | `test_contract.py`, `test_scan.py`, `test_container.py` |
 | AGQ-06 | Both skill layouts against a stub runner | Same command, same decision for all exit codes | Pass with the stub. **Live hosts pending.** | `test_distribution.py::test_adapters_reach_the_same_decision` |
 | AGQ-07 | Project start-up side effect, each isolation option removed in turn | Nothing runs, replay refused | Pass | `test_container.py`, `test_reuse.py::test_workers_import_nothing_from_the_repository` |
-| AGQ-08 | 500 files and 5 MiB, exceeded limits | p95 of 5 s, bounded children, clean-up | @@SPEED@@ | [Benchmark record](BENCHMARK.md), `test_container.py::test_timeout_is_inconclusive_and_cleans_up` |
+| AGQ-08 | 500 files and 5 MiB, exceeded limits | p95 of 5 s, bounded children, clean-up | Limits and clean-up pass. **Speed not confirmed.** | [Benchmark record](BENCHMARK.md), `test_container.py::test_timeout_is_inconclusive_and_cleans_up` |
 
 ## Delivery checklist (specification section 9)
 
@@ -61,7 +61,7 @@ settings or Git itself. 43 of them passed the scanner when first tried. All are 
 1. **Precision.** The specification requires 90% for blocking rules. All labeled sets together reach
    99%, but the engine was corrected against them. On first contact with unseen sets it was 74%.
 2. **Independent review** of this record and of the labels. The implementer wrote both.
-3. **Reference hardware** for the benchmark: a dedicated four-core Linux machine with 16 GiB.
+3. **Speed.** The full benchmark has to pass on the reference machine: four-core Linux with 16 GiB.
 4. **Live acceptance** of the two skills in Claude Code and Codex.
 5. **Platforms**: macOS arm64, Windows with Python 3.11 and 3.14, a glibc Linux host including replay.
 6. **License.** The owner has to choose one. See [LICENSES.md](LICENSES.md).
