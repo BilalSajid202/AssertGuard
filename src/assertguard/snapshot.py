@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import os
 import stat
+from collections.abc import Callable
 from dataclasses import dataclass, field
 
 from .gitio import Git, decode, encode_native
@@ -12,6 +13,7 @@ from .model import Finding, Stop
 from .profile import WORKTREE, Profile, is_link
 
 MAX_FILE = 4 * 1024 * 1024
+MAX_OTHER = 64 * 1024 * 1024  # application files, read only for replay
 MAX_TOTAL = 256 * 1024 * 1024
 SETTINGS = ("pytest.toml", ".pytest.toml", "pytest.ini", ".pytest.ini", "pyproject.toml", "tox.ini", "setup.cfg",
             ".coveragerc", ".coveragerc.toml")
@@ -40,6 +42,7 @@ class Side:
     git: Git
     files: dict[str, File]
     unavailable: set[str] = field(default_factory=set)
+    limit: Callable[[str], int] = lambda path: MAX_FILE
 
     def load(self, paths: list[str]) -> list[str]:
         """Read blobs in one batch. Return the paths that are missing or too large."""
@@ -48,7 +51,10 @@ class Side:
         sizes = self.git.sizes(oids)
         if any(size is None for size in sizes.values()):
             raise Stop("OBJECT_MISSING")
-        good = [oid for oid in oids if sizes[oid] <= MAX_FILE]
+        limits: dict[str, int] = {}
+        for path in wanted:
+            limits[self.files[path].oid] = max(self.limit(path), limits.get(self.files[path].oid, 0))
+        good = [oid for oid in oids if sizes[oid] <= limits[oid]]
         if sum(sizes[oid] for oid in good) > MAX_TOTAL:
             raise Stop("FILE_LIMIT")
         blobs = self.git.blobs(good)
@@ -116,11 +122,15 @@ def blob_id(data: bytes, length: int) -> str:
     return digest.hexdigest()
 
 
-def _same_content(data: bytes, oid: str) -> bool:
-    """Compare work tree bytes with a blob, allowing for checkout line endings."""
-    if blob_id(data, len(oid)) == oid:
+def _same_content(entry: File, oid: str) -> bool:
+    """Compare work tree bytes with a blob. Checkout line endings are undone when that is the only difference."""
+    if blob_id(entry.data, len(oid)) == oid:
         return True
-    return b"\r\n" in data and blob_id(data.replace(b"\r\n", b"\n"), len(oid)) == oid
+    plain = entry.data.replace(b"\r\n", b"\n")
+    if len(plain) != len(entry.data) and blob_id(plain, len(oid)) == oid:
+        entry.data = plain
+        return True
+    return False
 
 
 def _signature(info: os.stat_result) -> tuple:
@@ -130,7 +140,8 @@ def _signature(info: os.stat_result) -> tuple:
 class _Worktree:
     """One attempt at reading the work tree."""
 
-    def __init__(self, git: Git, wanted) -> None:
+    def __init__(self, git: Git, wanted, limit) -> None:
+        self.limit = limit
         self.git = git
         self.listing = (git.index(), git.untracked())
         self.gaps: list[Finding] = []
@@ -218,13 +229,13 @@ class _Worktree:
             self._gap("LINK_UNSUPPORTED", path)
             return
         self._total += info.st_size
-        if info.st_size > MAX_FILE or self._total > MAX_TOTAL:
+        if info.st_size > self.limit(path) or self._total > MAX_TOTAL:
             self._gap("FILE_LIMIT", path)
             return
         try:
             flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
             with open(os.open(native, flags), "rb") as stream:
-                data = stream.read(MAX_FILE + 1)
+                data = stream.read(info.st_size + 1)
         except OSError:
             self._gap("PATH_UNREADABLE", path)
             return
@@ -262,24 +273,27 @@ def capture(git: Git, profile: Profile, *, everything: bool = False) -> Snapshot
     def wanted(path: str) -> bool:
         return everything or in_scope(profile, path)
 
-    base = Side(git, {path: File(mode, oid) for path, (mode, oid) in base_tree.items()})
+    def limit(path: str) -> int:
+        return MAX_FILE if in_scope(profile, path) else MAX_OTHER
+
+    base = Side(git, {path: File(mode, oid) for path, (mode, oid) in base_tree.items()}, limit=limit)
     states: dict[str, str] = {}
     if live:
         for attempt in range(3):
-            tree = _Worktree(git, wanted)
+            tree = _Worktree(git, wanted, limit)
             if tree.stable() and git.resolve("HEAD") == head_commit:
                 break
         else:
             raise Stop("SNAPSHOT_CHANGED")
         gaps += tree.gaps
-        candidate = Side(git, tree.files, tree.unavailable)
+        candidate = Side(git, tree.files, tree.unavailable, limit)
         states = _reconcile(tree, base_tree, head_tree, gaps, wanted)
     else:
-        candidate = Side(git, {path: File(mode, oid) for path, (mode, oid) in head_tree.items()})
+        candidate = Side(git, {path: File(mode, oid) for path, (mode, oid) in head_tree.items()}, limit=limit)
         _links(candidate, wanted, gaps)
     _links(base, wanted, gaps)
 
-    changes = _changes(base, candidate, wanted, states)
+    changes = _changes(base, candidate, lambda path: in_scope(profile, path), states)
     needed = {c.path for c in changes} | {c.previous for c in changes if c.previous}
     needed |= {p for p in (*base.files, *candidate.files) if is_settings(profile, p)}
     if everything:
@@ -310,7 +324,7 @@ def _reconcile(tree: _Worktree, base_tree, head_tree, gaps: list[Finding], wante
         if entry.data is None:
             continue
         known = [t[path][1] for t in (tree.staged, head_tree, base_tree) if path in t]
-        entry.oid = next((oid for oid in known if _same_content(entry.data, oid)), "") or blob_id(entry.data, 40)
+        entry.oid = next((oid for oid in known if _same_content(entry, oid)), "") or blob_id(entry.data, 40)
     for path in {*tree.files, *tree.missing, *head_tree, *base_tree, *tree.staged}:
         if not wanted(path) or path in tree.unavailable:
             continue

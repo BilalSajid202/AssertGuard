@@ -53,8 +53,8 @@ ADVISORIES: dict[str, Entry] = {
 }
 
 REPLAY_FINDINGS: dict[str, Entry] = {
-    "REPLAY_REGRESSION": Entry(REVIEW, "A protected test passes on the baseline, fails on candidate code, and the candidate suite passes.",
-                               "Review a possible lost regression check."),
+    "REPLAY_REGRESSION": Entry(REVIEW, "A protected test passes on baseline code and fails on candidate code.",
+                               "Review a possible lost regression check, then correct the code or confirm the changed requirement."),
     "REPLAY_CANDIDATE_FAILED": Entry(BLOCK, "The candidate suite fails on candidate code.",
                                      "Fix the failing candidate tests or code and replay again."),
 }

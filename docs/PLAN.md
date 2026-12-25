@@ -40,4 +40,4 @@ Each one ends with a green test run, a commit and a push to `main`.
 | Fixtures outside test roots | Optional profile key `fixtures` | AG-01 "when configured" |
 | Pass / assertion failure / pass in replay | REVIEW | AG-08 "report a regression requiring review" |
 | Persistent state | None is kept | Nothing to corrupt, lock or migrate |
-| Isolation | Local Docker or Podman, image pinned by ID, no network, no mounts | Enforced by the OS and verified before target code starts |
+| Isolation | Local Docker, image pinned by ID, no network, no mounts | Enforced by the OS and verified before target code starts |
